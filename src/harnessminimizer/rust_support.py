@@ -488,6 +488,15 @@ def _inspect_crate_manifest(
     lib_rel_path: str | None = None
     lib_name: str | None = None
     if isinstance(lib_section, dict):
+        if lib_section.get("proc-macro") is True or lib_section.get("proc_macro") is True:
+            return None
+        crate_types = lib_section.get("crate-type")
+        if crate_types is None:
+            crate_types = lib_section.get("crate_type")
+        if isinstance(crate_types, list):
+            normalized_types = {str(t).strip() for t in crate_types}
+            if normalized_types and not (normalized_types & {"lib", "rlib"}):
+                return None
         if isinstance(lib_section.get("path"), str):
             lib_rel_path = lib_section["path"]
         if isinstance(lib_section.get("name"), str):
@@ -1076,6 +1085,22 @@ def _resolve_arbitrary_version(project_dir: str) -> str:
     return "1"
 
 
+def _resolve_wrapper_edition(
+    crates: list[RustCrateInfo], harness_source: str = ""
+) -> str:
+    """Resolve Cargo/rustc edition for wrapper compilation, falling back for legacy attrs in 2024 crates."""
+    edition = crates[0].edition if crates else "2021"
+    if edition not in {"2018", "2021", "2024"}:
+        edition = "2021"
+    if edition == "2024" and harness_source:
+        cleaned = _strip_rust_comments_and_strings(harness_source)
+        if re.search(r"#\s*\[\s*(?:no_mangle|export_name|link_section)\b", cleaned) or any(
+            not m.group(1) for m in re.finditer(r'(\bunsafe\s+)?\bextern\s*(?:"[^"]+"\s*)?\{', cleaned)
+        ):
+            return "2021"
+    return edition
+
+
 def scaffold_rust_candidate_crate(
     harness_path: str,
     workspace_dir: str | Path,
@@ -1195,9 +1220,7 @@ def scaffold_rust_candidate_crate(
             )
             injected_crates.append("arbitrary")
 
-    edition = discovered[0].edition if discovered else "2021"
-    if edition not in {"2018", "2021", "2024"}:
-        edition = "2021"
+    edition = _resolve_wrapper_edition(discovered, harness_source)
     panic_mode = "abort" if (config.use_asan or panic_exit_code is None) else "unwind"
     patch_toml = _extract_patch_replace_toml(config.project_dir)
 
@@ -1271,10 +1294,13 @@ def _extract_direct_plan_from_cargo_json(
     config: RustBuildConfig,
     *,
     harness_uses_arbitrary: bool = False,
+    harness_source: str = "",
 ) -> dict[str, object]:
     """Capture prebuilt ``--extern`` rlibs and ``-L`` dirs for lock-free rustc."""
     externs: dict[str, str] = {}
     native_dirs: list[str] = []
+    dep_dirs: list[str] = []
+    host_dep_dirs: list[str] = []
     direct_lib_names = {c.lib_name for c in crates} | {"arbitrary"}
     for line in stdout_text.splitlines():
         line = line.strip()
@@ -1291,12 +1317,21 @@ def _extract_direct_plan_from_cargo_json(
             if not any(k in {"lib", "rlib", "proc-macro"} for k in kinds):
                 continue
             name = str(target.get("name", "")).replace("-", "_")
-            if name not in direct_lib_names:
-                continue
+            is_proc_macro = "proc-macro" in kinds and not any(k in {"lib", "rlib"} for k in kinds)
             for fname in msg.get("filenames") or []:
                 if isinstance(fname, str) and (fname.endswith(".rlib") or fname.endswith(".so")):
                     if os.path.isfile(fname):
-                        externs[name] = fname
+                        parent_dir = str(Path(fname).parent)
+                        if is_proc_macro or (
+                            config.target_triple and config.target_triple not in fname and fname.endswith(".so")
+                        ):
+                            if parent_dir not in host_dep_dirs:
+                                host_dep_dirs.append(parent_dir)
+                        else:
+                            if parent_dir not in dep_dirs:
+                                dep_dirs.append(parent_dir)
+                        if name in direct_lib_names and name not in externs:
+                            externs[name] = fname
                         break
         elif reason == "build-script-executed":
             for path in msg.get("linked_paths") or []:
@@ -1306,6 +1341,10 @@ def _extract_direct_plan_from_cargo_json(
     target_deps_dir = Path(config.target_dir) / config.target_triple / "debug" / "deps"
     host_deps_dir = Path(config.target_dir) / "debug" / "deps"
     deps_dir = target_deps_dir if target_deps_dir.is_dir() else host_deps_dir
+    if target_deps_dir.is_dir() and str(target_deps_dir) not in dep_dirs:
+        dep_dirs.insert(0, str(target_deps_dir))
+    if host_deps_dir.is_dir() and str(host_deps_dir) not in host_dep_dirs:
+        host_dep_dirs.insert(0, str(host_deps_dir))
     # Fallback scan for any target/arbitrary crate rlib not emitted in JSON (already fresh).
     if deps_dir.is_dir():
         fallback_names = [crate.lib_name for crate in crates]
@@ -1326,17 +1365,23 @@ def _extract_direct_plan_from_cargo_json(
                 if plain.is_file():
                     externs[lib_name] = str(plain)
 
-    edition = crates[0].edition if crates else "2021"
-    if edition not in {"2018", "2021", "2024"}:
-        edition = "2021"
+    edition = _resolve_wrapper_edition(crates, harness_source)
+    primary_deps_dir = str(deps_dir) if deps_dir.is_dir() else (dep_dirs[0] if dep_dirs else "")
+    primary_host_dir = (
+        str(host_deps_dir)
+        if host_deps_dir.is_dir() and host_deps_dir != deps_dir
+        else (host_dep_dirs[0] if host_dep_dirs else "")
+    )
     return {
         "schema_version": 1,
         "edition": edition,
         "target_triple": config.target_triple,
         "use_asan": config.use_asan,
         "sanitizer": config.sanitizer,
-        "deps_dir": str(deps_dir) if deps_dir.is_dir() else "",
-        "host_deps_dir": str(host_deps_dir) if host_deps_dir.is_dir() and host_deps_dir != deps_dir else "",
+        "deps_dir": primary_deps_dir,
+        "dep_dirs": dep_dirs,
+        "host_deps_dir": primary_host_dir,
+        "host_dep_dirs": host_dep_dirs,
         "manifest_dir": str(Path(config.project_dir).resolve()),
         "native_dirs": native_dirs,
         "externs": externs,
@@ -1418,7 +1463,11 @@ def compile_rust_reference(
     os.chmod(output_bin, 0o755)
 
     plan = _extract_direct_plan_from_cargo_json(
-        proc.stdout, crates, config, harness_uses_arbitrary=harness_uses_arbitrary
+        proc.stdout,
+        crates,
+        config,
+        harness_uses_arbitrary=harness_uses_arbitrary,
+        harness_source=harness_text,
     )
     plan_path = Path(config.plan_file) if config.plan_file else (work / RUST_DIRECT_PLAN_FILE)
     replace_regular_file(plan_path, (json.dumps(plan, indent=2, sort_keys=True) + "\n").encode("utf-8"))
@@ -1443,7 +1492,7 @@ def _find_direct_plan_path(
         if path.is_file():
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(data, dict) and data.get("deps_dir") and data.get("externs"):
+                if isinstance(data, dict) and data.get("externs"):
                     return path
             except (OSError, ValueError):
                 continue
@@ -1460,7 +1509,7 @@ def _load_direct_plan(
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and data.get("deps_dir") and data.get("externs"):
+        if isinstance(data, dict) and data.get("externs"):
             return data
     except (OSError, ValueError):
         return None
@@ -1470,6 +1519,8 @@ def _load_direct_plan(
 def _is_direct_rustc_limitation(error_output: str) -> bool:
     low = error_output.lower()
     if "error[e0463]" in low or "can't find crate" in low:
+        return True
+    if "only metadata stub found" in low:
         return True
     if "proc-macro" in low or "proc macro" in low:
         return True
@@ -1540,21 +1591,31 @@ def compile_rust_candidate(
                 "-C", "debug-assertions=on",
                 "-C", "overflow-checks=on",
                 "-C", f"panic={'abort' if plan.get('use_asan') else 'unwind'}",
-                "-L", f"dependency={plan['deps_dir']}",
             ])
-            # Cargo places host proc-macro .so crates (e.g. derive_arbitrary) in
-            # <target_dir>/debug/deps even when --target <triple> is passed.
-            host_deps = str(plan.get("host_deps_dir") or "")
-            if not host_deps and config.target_dir:
-                inferred_host = Path(config.target_dir) / "debug" / "deps"
-                if inferred_host.is_dir():
-                    host_deps = str(inferred_host)
-            if host_deps and host_deps != str(plan["deps_dir"]) and os.path.isdir(host_deps):
-                cmd.extend(["-L", f"dependency={host_deps}"])
+            seen_dep_dirs: set[str] = set()
+            for raw_dir in [
+                plan.get("deps_dir"),
+                *(plan.get("dep_dirs") or []),
+                plan.get("host_deps_dir"),
+                *(plan.get("host_dep_dirs") or []),
+            ]:
+                dep_s = str(raw_dir or "").strip()
+                if dep_s and dep_s not in seen_dep_dirs and os.path.isdir(dep_s):
+                    seen_dep_dirs.add(dep_s)
+                    cmd.extend(["-L", f"dependency={dep_s}"])
+            if config.target_dir:
+                inferred_host = str((Path(config.target_dir) / "debug" / "deps"))
+                if inferred_host not in seen_dep_dirs and os.path.isdir(inferred_host):
+                    seen_dep_dirs.add(inferred_host)
+                    cmd.extend(["-L", f"dependency={inferred_host}"])
             for native in plan.get("native_dirs") or []:
                 cmd.extend(["-L", str(native)])
             for crate_lib, rlib_path in sorted((plan.get("externs") or {}).items()):
                 cmd.extend(["--extern", f"{crate_lib}={rlib_path}"])
+                if rlib_path.endswith(".rlib"):
+                    rmeta_path = str(Path(rlib_path).with_suffix(".rmeta"))
+                    if os.path.isfile(rmeta_path):
+                        cmd.extend(["--extern", f"{crate_lib}={rmeta_path}"])
             if plan.get("use_asan") and plan.get("sanitizer"):
                 cmd.extend(["-Z", f"sanitizer={plan['sanitizer']}"])
             cmd.extend(plan.get("rustc_flags") or [])
@@ -1767,6 +1828,86 @@ def _format_rust_byte_slice(data: bytes) -> str:
     return "const HM_INPUT_BYTES: &[u8] = &[\n" + "\n".join(rows) + "\n];\n"
 
 
+def _find_rust_inner_attr_insert_offset(source: str, cleaned: str | None = None) -> int:
+    """Return the offset immediately after any leading crate/module ``#![...]`` inner attributes."""
+    masked = cleaned if cleaned is not None else _strip_rust_comments_and_strings(source)
+    n = len(masked)
+    pos = 0
+    insert_pos = 0
+    while pos < n:
+        while pos < n and masked[pos].isspace():
+            pos += 1
+        if not masked.startswith("#!", pos):
+            break
+        j = pos + 2
+        while j < n and masked[j].isspace():
+            j += 1
+        if j >= n or masked[j] != "[":
+            break
+        depth = 0
+        while j < n:
+            ch = masked[j]
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    j += 1
+                    break
+            j += 1
+        if depth != 0:
+            break
+        if j < n and source[j] == "\n":
+            j += 1
+        insert_pos = j
+        pos = j
+    return insert_pos
+
+
+def _splice_const_and_body(
+    source: str, const_decl: str, body_start: int, body_insert: str, body_end: int | None = None, body_suffix: str = ""
+) -> str:
+    """Insert ``HM_INPUT_BYTES`` after inner attributes and inject shadow binding at the entry body."""
+    attr_pos = _find_rust_inner_attr_insert_offset(source)
+    decl = ("\n" if attr_pos > 0 and source[attr_pos - 1] != "\n" else "") + const_decl
+    if body_end is None:
+        if attr_pos <= body_start:
+            return source[:attr_pos] + decl + source[attr_pos:body_start] + body_insert + source[body_start:]
+        return source[:body_start] + body_insert + source[body_start:attr_pos] + decl + source[attr_pos:]
+    if attr_pos <= body_start:
+        return (
+            source[:attr_pos]
+            + decl
+            + source[attr_pos:body_start]
+            + body_insert
+            + source[body_start:body_end]
+            + body_suffix
+            + source[body_end:]
+        )
+    return (
+        source[:body_start]
+        + body_insert
+        + source[body_start:body_end]
+        + body_suffix
+        + source[body_end:attr_pos]
+        + decl
+        + source[attr_pos:]
+    )
+
+
+def _find_matching_delim(masked: str, open_idx: int, open_ch: str, close_ch: str) -> int | None:
+    depth = 0
+    for idx in range(open_idx, len(masked)):
+        ch = masked[idx]
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return idx
+    return None
+
+
 def inline_rust_direct_input(source: str, crash_bytes: bytes) -> str:
     """Inline *crash_bytes* directly into a Rust fuzz harness without external headers."""
     cleaned = _strip_rust_comments_and_strings(source)
@@ -1774,7 +1915,7 @@ def inline_rust_direct_input(source: str, crash_bytes: bytes) -> str:
 
     # Style 1: pub fn fuzz_target(data: &[u8]) { ... }
     fn_match = re.search(
-        r"\bpub\s+(?:unsafe\s+)?fn\s+fuzz_target\s*\(\s*(mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*&(?:'[A-Za-z_][A-Za-z0-9_]*\s+)?\[u8\]\s*,?\s*\)\s*\{",
+        r"\bpub\s+(?:unsafe\s+)?fn\s+fuzz_target\s*\(\s*(mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*&(?:'[A-Za-z_][A-Za-z0-9_]*\s+)?\[u8\]\s*,?\s*\)\s*(?:->\s*[^{]+)?\{",
         cleaned,
     )
     if fn_match:
@@ -1784,7 +1925,7 @@ def inline_rust_direct_input(source: str, crash_bytes: bytes) -> str:
             return source
         insert_pos = fn_match.end()
         shadow = f"\n    let {mut_kw}{param}: &[u8] = HM_INPUT_BYTES;\n"
-        return const_decl + source[:insert_pos] + shadow + source[insert_pos:]
+        return _splice_const_and_body(source, const_decl, insert_pos, shadow)
 
     # Style 2a: fuzz_target!(|data: &[u8]| { ... }); or fuzz_target!(|data| { ... });
     macro_match = re.search(
@@ -1798,7 +1939,24 @@ def inline_rust_direct_input(source: str, crash_bytes: bytes) -> str:
             return source
         insert_pos = macro_match.end()
         shadow = f"\n    let {mut_kw}{param}: &[u8] = HM_INPUT_BYTES;\n"
-        return const_decl + source[:insert_pos] + shadow + source[insert_pos:]
+        return _splice_const_and_body(source, const_decl, insert_pos, shadow)
+
+    # Style 2a-expr: brace-less fuzz_target!(|data: &[u8]| expr);
+    macro_expr_match = re.search(
+        r"\bfuzz_target\s*!\s*(\()\s*\|\s*(mut\s+)?([A-Za-z_][A-Za-z0-9_]*)(?:\s*:\s*&(?:'[A-Za-z_][A-Za-z0-9_]*\s+)?\[u8\])?\s*\|\s*(?!\{)",
+        cleaned,
+    )
+    if macro_expr_match:
+        mut_kw = macro_expr_match.group(2) or ""
+        param = macro_expr_match.group(3)
+        if param == "_" or param.startswith("_"):
+            return source
+        close_idx = _find_matching_delim(cleaned, macro_expr_match.start(1), "(", ")")
+        if close_idx is not None:
+            shadow = f"{{\n    let {mut_kw}{param}: &[u8] = HM_INPUT_BYTES;\n    "
+            return _splice_const_and_body(
+                source, const_decl, macro_expr_match.end(), shadow, body_end=close_idx, body_suffix="\n}"
+            )
 
     # Style 2b: fuzz_target!(|data: ArbitraryType| { ... });
     typed_macro_match = re.search(
@@ -1816,7 +1974,28 @@ def inline_rust_direct_input(source: str, crash_bytes: bytes) -> str:
             "\n    let mut __hm_u = arbitrary::Unstructured::new(HM_INPUT_BYTES);\n"
             f"    let Ok({mut_kw}{param}) = <{ty} as arbitrary::Arbitrary>::arbitrary(&mut __hm_u) else {{ return; }};\n"
         )
-        return const_decl + source[:insert_pos] + shadow + source[insert_pos:]
+        return _splice_const_and_body(source, const_decl, insert_pos, shadow)
+
+    # Style 2b-expr: brace-less fuzz_target!(|data: ArbitraryType| expr);
+    typed_expr_match = re.search(
+        r"\bfuzz_target\s*!\s*(\()\s*\|\s*(mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^|]+?)\s*\|\s*(?!\{)",
+        cleaned,
+    )
+    if typed_expr_match:
+        mut_kw = typed_expr_match.group(2) or ""
+        param = typed_expr_match.group(3)
+        ty = source[typed_expr_match.start(4) : typed_expr_match.end(4)].strip()
+        if param == "_" or param.startswith("_"):
+            return source
+        close_idx = _find_matching_delim(cleaned, typed_expr_match.start(1), "(", ")")
+        if close_idx is not None:
+            shadow = (
+                "{\n    let mut __hm_u = arbitrary::Unstructured::new(HM_INPUT_BYTES);\n"
+                f"    let Ok({mut_kw}{param}) = <{ty} as arbitrary::Arbitrary>::arbitrary(&mut __hm_u) else {{ return; }};\n    "
+            )
+            return _splice_const_and_body(
+                source, const_decl, typed_expr_match.end(), shadow, body_end=close_idx, body_suffix="\n}"
+            )
 
     # Style 3: LLVMFuzzerTestOneInput(data: *const u8, size: usize) -> i32 { ... }
     llvm_match = re.search(
@@ -1834,7 +2013,7 @@ def inline_rust_direct_input(source: str, crash_bytes: bytes) -> str:
             return source
         insert_pos = llvm_match.end()
         shadow = "\n" + "\n".join(stmts) + "\n"
-        return const_decl + source[:insert_pos] + shadow + source[insert_pos:]
+        return _splice_const_and_body(source, const_decl, insert_pos, shadow)
 
     # Style 4: fn main() { ... } — standalone entry with no slice parameter to shadow.
     if re.search(r"\bfn\s+main\s*\(\s*\)", cleaned):
@@ -1867,6 +2046,9 @@ _RUST_RUNTIME_FRAME_PREFIXES = (
     "std::panicking::",
     "std::sys::",
     "std::rt::",
+    "std::process::abort",
+    "panic_unwind::",
+    "__rustc::",
     "rust_begin_unwind",
     "rust_panic",
     "__rust_start_panic",
@@ -1917,18 +2099,97 @@ _RUST_HARNESS_STOP_FUNCS = (
 )
 
 
+_RUST_ENTRY_BOUNDARY_PREFIXES = (
+    "poc_driver::main",
+    "std::rt::lang_start",
+    "std::panic::catch_unwind",
+)
+_RUST_ENTRY_BOUNDARY_PATHS = (
+    "poc_driver.rs",
+    "/rust_ref_crate/src/lib.rs",
+)
+
+
+_RUST_STDLIB_OR_DRIVER_PATH_MARKERS = (
+    "/rustc/",
+    "/library/std/",
+    "/library/core/",
+    "/library/alloc/",
+    "library/std/",
+    "library/core/",
+    "library/alloc/",
+    "poc_driver.rs",
+    "/rust_ref_crate/src/lib.rs",
+)
+
+
+_POC_DRIVER_FUNC_RE = re.compile(r"(?:^|::)poc_driver(?:_[0-9a-f]+)?::main(?:\b|::)")
+_POC_DRIVER_PATH_RE = re.compile(r"(?:^|/)src/bin/poc_driver(?:_[0-9a-f]+)?\.rs(?::|\b)")
+_HM_WRAPPER_FUNC_RE = re.compile(r"\bhm_rust_harness(?:_[0-9a-f]+)?::__hm_")
+
+
+def is_rust_stdlib_or_panic_frame(func: str, location: str) -> bool:
+    """Identify Rust stdlib/panic/unwind/driver runtime frames without matching C basenames."""
+    clean_func = func.strip()
+    if "::harness::" in clean_func:
+        return False
+    if _POC_DRIVER_FUNC_RE.search(clean_func) or _POC_DRIVER_PATH_RE.search(location):
+        return True
+    if any(clean_func.startswith(prefix) or f"::{prefix}" in clean_func for prefix in _RUST_RUNTIME_FRAME_PREFIXES):
+        return True
+    if any(marker in location for marker in _RUST_STDLIB_OR_DRIVER_PATH_MARKERS):
+        return True
+    return False
+
+
 def is_rust_runtime_frame(func: str, location: str) -> bool:
+    if is_rust_stdlib_or_panic_frame(func, location):
+        return True
     clean_func = func.strip()
     if "::harness::" in clean_func:
         return False
     if clean_func in _RUST_RUNTIME_EXACT_FUNCS:
         return True
-    if any(clean_func.startswith(prefix) or f"::{prefix}" in clean_func for prefix in _RUST_RUNTIME_FRAME_PREFIXES):
-        return True
-    if any(marker in location for marker in _RUST_RUNTIME_PATH_MARKERS):
+    if "libc.so" in location:
         return True
     loc_path = location.split(":", 1)[0].replace("\\", "/")
     if loc_path and loc_path.rsplit("/", 1)[-1] in _RUST_RUNTIME_PATH_BASENAMES:
+        return True
+    return False
+
+
+def _is_harness_stop_frame(
+    func: str,
+    location: str,
+    harness_resolved: str | None = None,
+    harness_name: str | None = None,
+) -> bool:
+    clean_func = func.strip()
+    if "::harness::" in clean_func:
+        return True
+    if any(tok in clean_func for tok in _RUST_HARNESS_STOP_FUNCS):
+        return True
+    if harness_resolved and location and harness_resolved in location:
+        return True
+    if harness_name and location and Path(location.split(":", 1)[0]).name == harness_name:
+        return True
+    return False
+
+
+def _is_rust_entry_boundary_frame(func: str, location: str) -> bool:
+    clean_func = func.strip()
+    if "::harness::" in clean_func:
+        return True
+    if any(tok in clean_func for tok in _RUST_HARNESS_STOP_FUNCS) or _HM_WRAPPER_FUNC_RE.search(clean_func):
+        return True
+    if _POC_DRIVER_FUNC_RE.search(clean_func) or _POC_DRIVER_PATH_RE.search(location):
+        return True
+    if any(
+        clean_func.startswith(prefix) or f"::{prefix}" in clean_func
+        for prefix in _RUST_ENTRY_BOUNDARY_PREFIXES
+    ):
+        return True
+    if any(marker in location for marker in _RUST_ENTRY_BOUNDARY_PATHS):
         return True
     return False
 
@@ -2007,19 +2268,20 @@ def extract_rust_backtrace_frames(
                 i += 1
         i += 1
 
-        if not seen_non_runtime and is_rust_runtime_frame(func, loc):
-            continue
-        seen_non_runtime = True
+        if stop_at_harness and _is_harness_stop_frame(
+            func, loc, harness_resolved=harness_resolved, harness_name=harness_name
+        ):
+            break
 
-        if stop_at_harness:
-            if any(tok in func for tok in _RUST_HARNESS_STOP_FUNCS):
-                break
-            if harness_resolved and loc and harness_resolved in loc:
-                break
-            if harness_name and loc and Path(loc.split(":", 1)[0]).name == harness_name:
+        if not seen_non_runtime:
+            if is_rust_runtime_frame(func, loc):
+                continue
+        else:
+            if stop_at_harness and _is_rust_entry_boundary_frame(func, loc):
                 break
             if is_rust_runtime_frame(func, loc):
-                break
+                continue
+        seen_non_runtime = True
 
         frame_idx = len(frames)
         if loc:

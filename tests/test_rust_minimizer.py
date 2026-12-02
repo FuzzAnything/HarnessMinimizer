@@ -1077,6 +1077,166 @@ class TestRustApiPipelineMocked(unittest.TestCase):
             self.assertIn("pub mod harness {", direct_main)
             self.assertNotIn("use crate::fuzz_target;", direct_main)
 
+    def test_step_c_rust_trace_inlining_manifest_and_2024_compat_regressions(self):
+        # 1. normalize_crash_signature generalizes Rust ::h<16hex> symbol hashes
+        raw_sig = "    #0 0x55aabbcc in mini_parser::parse::h0123456789abcdef /src/lib.rs:42:9"
+        norm_pattern = symbolized_trace.normalize_crash_signature(raw_sig, escape=True)
+        other_build = "    #0 0x77deadbeef in mini_parser::parse::hfedcba9876543210 /src/lib.rs:42:9"
+        self.assertIsNotNone(re.search(norm_pattern, other_build))
+        self.assertIsNotNone(re.fullmatch(norm_pattern, other_build.strip()))
+
+        # 2. extract_stack_trace drops Rust ASan stdlib/panic frames while retaining C library frames
+        rust_asan_trace = (
+            "    #0 0x1000 in __rustc::rust_begin_unwind /rustc/abc/library/std/src/panicking.rs:10:1\n"
+            "    #1 0x1001 in core::panicking::panic_fmt /rustc/abc/library/core/src/panicking.rs:20:2\n"
+            "    #2 0x1002 in mini_parser::parse_packet /src/mini_parser/src/lib.rs:15:5\n"
+            "    #3 0x1003 in hm_rust_harness::harness::fuzz_target /out/harness_000.rs:8:3\n"
+        )
+        extracted = symbolized_trace.extract_stack_trace(rust_asan_trace, harness_path="/out/harness_000.rs")
+        self.assertIsNotNone(extracted)
+        self.assertIn("mini_parser::parse_packet", extracted)
+        self.assertNotIn("rust_begin_unwind", extracted)
+        self.assertNotIn("core::panicking", extracted)
+        self.assertNotIn("harness_000.rs", extracted)
+
+        c_trace = (
+            "    #0 0x2000 in check_condition /src/library/assert.c:3:4\n"
+            "    #1 0x2001 in crash /src/library.cc:7:3\n"
+            "    #2 0x2002 in LLVMFuzzerTestOneInput /tmp/harness.cpp:5:1\n"
+        )
+        c_extracted = symbolized_trace.extract_stack_trace(c_trace, harness_path="/tmp/harness.cpp")
+        self.assertIsNotNone(c_extracted)
+        self.assertIn("in check_condition /src/library/assert.c:3:4", c_extracted)
+
+        # 3. extract_rust_backtrace_frames skips interleaved /rustc/ frames without truncating library stack
+        interleaved_bt = (
+            "stack backtrace:\n"
+            "   0: core::panicking::panic_bounds_check\n"
+            "             at /rustc/abc/library/core/src/panicking.rs:101:5\n"
+            "   1: mini_parser::leaf\n"
+            "             at /repo/src/lib.rs:12:3\n"
+            "   2: core::ops::function::FnOnce::call_once\n"
+            "             at /rustc/abc/library/core/src/ops/function.rs:250:5\n"
+            "   3: mini_parser::entry\n"
+            "             at /repo/src/lib.rs:4:5\n"
+            "   4: hm_rust_harness::harness::fuzz_target\n"
+            "             at /out/harness_000.rs:9:5\n"
+        )
+        bt_frames = rust_support.extract_rust_backtrace_frames(
+            interleaved_bt, harness_path="/out/harness_000.rs", stop_at_harness=True
+        )
+        self.assertEqual(len(bt_frames), 2)
+        self.assertIn("mini_parser::leaf", bt_frames[0])
+        self.assertIn("mini_parser::entry", bt_frames[1])
+
+        # 4. inline_rust_direct_input preserves leading #![...], supports return types & braceless macros
+        src_inner_ret = (
+            "#![allow(unused)]\n"
+            "#![cfg_attr(all(), deny(warnings))]\n"
+            "pub fn fuzz_target(data: &[u8]) -> Result<(), ()> {\n"
+            "    if data.is_empty() { return Err(()); }\n"
+            "    Ok(())\n"
+            "}\n"
+        )
+        inlined_ret = rust_support.inline_rust_direct_input(src_inner_ret, b"AB")
+        self.assertTrue(inlined_ret.startswith("#![allow(unused)]\n#![cfg_attr(all(), deny(warnings))]\nconst HM_INPUT_BYTES: &[u8] = &[\n"))
+        self.assertIn("let data: &[u8] = HM_INPUT_BYTES;", inlined_ret)
+
+        src_braceless = (
+            "#![allow(unused)]\n"
+            "fuzz_target!(|data: &[u8]| demo::parse(data));\n"
+        )
+        inlined_braceless = rust_support.inline_rust_direct_input(src_braceless, b"\x01\x02")
+        self.assertTrue(inlined_braceless.startswith("#![allow(unused)]\nconst HM_INPUT_BYTES: &[u8] = &[\n"))
+        self.assertIn("let data: &[u8] = HM_INPUT_BYTES;", inlined_braceless)
+        self.assertIn("demo::parse(data)", inlined_braceless)
+
+        # 5. _inspect_crate_manifest skips proc-macro & cdylib-only crates; 2024 + #[no_mangle] uses 2021 wrapper
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for member_name, toml_text in (
+                ("proc_helper", '[package]\nname = "proc_helper"\nversion = "0.1.0"\nedition = "2024"\n[lib]\nproc-macro = true\n'),
+                ("cdylib_only", '[package]\nname = "cdylib_only"\nversion = "0.1.0"\nedition = "2024"\n[lib]\ncrate-type = ["cdylib"]\n'),
+                ("real_lib", '[package]\nname = "real_lib"\nversion = "0.1.0"\nedition = "2024"\n'),
+            ):
+                mdir = root / member_name
+                (mdir / "src").mkdir(parents=True)
+                (mdir / "Cargo.toml").write_text(toml_text, encoding="utf-8")
+                (mdir / "src" / "lib.rs").write_text("pub fn f() {}\n", encoding="utf-8")
+            (root / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["proc_helper", "cdylib_only", "real_lib"]\nresolver = "2"\n',
+                encoding="utf-8",
+            )
+            discovered = rust_support.discover_rust_crates(str(root))
+            self.assertEqual([c.name for c in discovered], ["real_lib"])
+
+            legacy_harness = root / "legacy_llvm.rs"
+            legacy_harness.write_text(
+                "#[no_mangle]\n"
+                'pub extern "C" fn LLVMFuzzerTestOneInput(_data: *const u8, _size: usize) -> i32 { 0 }\n',
+                encoding="utf-8",
+            )
+            cfg = rust_support.RustBuildConfig(
+                project_dir=str(root),
+                target_dir=str(root / "target"),
+                target_triple="x86_64-unknown-linux-gnu",
+            )
+            ws = rust_support.scaffold_rust_candidate_crate(str(legacy_harness), root / "ws", cfg, crates=discovered)
+            self.assertIn('edition = "2021"', (ws / "Cargo.toml").read_text(encoding="utf-8"))
+            plan = rust_support._extract_direct_plan_from_cargo_json(
+                "", discovered, cfg, harness_source=legacy_harness.read_text(encoding="utf-8")
+            )
+            self.assertEqual(plan["edition"], "2021")
+
+            # 6. compile_rust_candidate emits sibling .rmeta --extern alongside .rlib for nightly pipelining
+            rmeta_dir = root / "rmeta_out"
+            rmeta_dir.mkdir()
+            fake_rlib = rmeta_dir / "libfoo-1234.rlib"
+            fake_rmeta = rmeta_dir / "libfoo-1234.rmeta"
+            fake_rlib.write_bytes(b"")
+            fake_rmeta.write_bytes(b"")
+            cand_rs = root / "rmeta_harness.rs"
+            cand_rs.write_text("pub fn fuzz_target(_data: &[u8]) {}\n", encoding="utf-8")
+            plan_path = root / rust_support.RUST_DIRECT_PLAN_FILE
+            plan_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "edition": "2021",
+                        "target_triple": "x86_64-unknown-linux-gnu",
+                        "use_asan": False,
+                        "sanitizer": None,
+                        "deps_dir": str(rmeta_dir),
+                        "dep_dirs": [str(rmeta_dir)],
+                        "host_dep_dirs": [],
+                        "host_deps_dir": "",
+                        "manifest_dir": str(root),
+                        "native_dirs": [],
+                        "externs": {"foo": str(fake_rlib)},
+                        "rustc_flags": [],
+                        "linker_args": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rmeta_out_bin = root / "rmeta_out.bin"
+
+            def fake_subproc(cmd, **_kwargs):
+                Path(rmeta_out_bin).write_bytes(b"\x7fELF")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(rust_support.subprocess, "run", side_effect=fake_subproc):
+                rc, cmd_used, _err = rust_support.compile_rust_candidate(
+                    str(cand_rs),
+                    str(rmeta_out_bin),
+                    f"--rust-project-dir={root} --rust-target-dir={root / 't'}",
+                    "",
+                    work_dir=root,
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn(f"foo={fake_rlib}", cmd_used)
+            self.assertIn(f"foo={fake_rmeta}", cmd_used)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2094,8 +2094,9 @@ def auto_var_init_tester_args(enabled: bool) -> list[str]:
 def run_command(cmd: list[str], error_prefix: str, env: dict[str, str] | None = None, ignore_errors: bool = False) -> subprocess.CompletedProcess[str]:
     if "--require-reference-traces" in cmd:
         env = reference_trace_environment(env)
+    exec_cmd = [sys.executable, *cmd] if (cmd and str(cmd[0]).endswith(".py")) else cmd
     proc = run_supervised(
-        cmd,
+        exec_cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -3165,7 +3166,7 @@ def _probe_reference_stack_depth_stability(
             )
             print(
                 f"[!] Stack-depth strictness disabled for {label}: "
-                f"stability compile {run_index}/{STACK_DEPTH_STABILITY_RUNS} "
+                f"stability compile {run_index}/{stability_runs} "
                 f"failed (exit={compile_proc.returncode})."
             )
             try:
@@ -3199,7 +3200,7 @@ def _probe_reference_stack_depth_stability(
             )
             print(
                 f"[!] Stack-depth strictness disabled for {label}: "
-                f"stability execution {run_index}/{STACK_DEPTH_STABILITY_RUNS} "
+                f"stability execution {run_index}/{stability_runs} "
                 f"did not reproduce the reference crash (exit={proc.returncode})."
             )
             return False
@@ -3217,7 +3218,7 @@ def _probe_reference_stack_depth_stability(
     if stable:
         print(
             f"[+] Stack-depth strictness enabled for {label}: "
-            f"{STACK_DEPTH_STABILITY_RUNS}/{STACK_DEPTH_STABILITY_RUNS} compile+execute samples "
+            f"{stability_runs}/{stability_runs} compile+execute samples "
             f"had depth {expected_depth}."
         )
     else:
@@ -3225,7 +3226,7 @@ def _probe_reference_stack_depth_stability(
         print(
             f"[!] Stack-depth strictness disabled for {label}: "
             f"observed depths [{unique_depths}] across "
-            f"{STACK_DEPTH_STABILITY_RUNS} compile+execute samples; reference depth is {expected_depth}."
+            f"{stability_runs} compile+execute samples; reference depth is {expected_depth}."
         )
     return stable
 

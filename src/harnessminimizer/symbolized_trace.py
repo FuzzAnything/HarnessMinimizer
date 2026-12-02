@@ -14,13 +14,19 @@ STACK_FRAME_COUNT_PATTERN = re.compile(r"^\s*#\d+\s+0x[0-9a-fA-F]+\b")
 SOURCE_LOCATION_PATTERN = re.compile(r"(/[^:\s\)]+):(\d+)(?::(\d+))?")
 LLVMFuzzerTestOneInput_PATTERN = re.compile(r"\bLLVMFuzzerTestOneInput\b")
 _RUST_HARNESS_STOP_PATTERN = re.compile(
-    r"\b(?:__hm_run|__hm_macro_entry|__fuzzagent_run|__fuzzagent_macro_entry)\b"
+    r"\b(?:__hm_run|__hm_macro_entry|__fuzzagent_run|__fuzzagent_macro_entry"
+    r"|std::rt::lang_start)\b|\bpoc_driver(?:_[0-9a-f]+)?::main\b(?!::\{)|::harness::"
 )
 MEMORY_ADDRESS_PATTERN = re.compile(r"\b0x[0-9a-fA-F]+\b")
+_RUST_SYMBOL_HASH_PATTERN = re.compile(r"::h[0-9a-f]{16}(?=(?:\s|\(|$|<))")
 _SIGNATURE_PART_PATTERN = re.compile(
     rf"(?:(?<!\S)[^:\s()/]+)?{SOURCE_LOCATION_PATTERN.pattern}|"
     r"(?<=\()[^()\r\n]+(?=\+0x[0-9a-fA-F]+\))|"
+    rf"(?P<rust_hash>{_RUST_SYMBOL_HASH_PATTERN.pattern})|"
     rf"(?P<address>{MEMORY_ADDRESS_PATTERN.pattern})"
+)
+_ASAN_FRAME_FUNCTION_PATTERN = re.compile(
+    r"^\s*#\d+\s+0x[0-9a-fA-F]+\s+in\s+(?P<body>.+?)\s*$"
 )
 # Recognize runtime families, including source-less frames. Do not classify a
 # frame merely because its name/path contains words such as "sanitizer".
@@ -56,14 +62,24 @@ def is_runtime_frame(line: str) -> bool:
     if _SANITIZER_SYMBOL.search(line) or _SANITIZER_MODULE.search(line) or _ABORT_SYMBOL.search(line):
         return True
     location = SOURCE_LOCATION_PATTERN.search(line)
-    if location is None:
-        return False
-    path = location.group(1)
-    name = path.rsplit("/", 1)[-1]
-    return (
-        bool(_SANITIZER_SOURCE.search(path))
-        or name in _SANITIZER_SOURCE_NAMES
-    )
+    loc_text = location.group(0) if location is not None else ""
+    if location is not None:
+        path = location.group(1)
+        name = path.rsplit("/", 1)[-1]
+        if bool(_SANITIZER_SOURCE.search(path)) or name in _SANITIZER_SOURCE_NAMES:
+            return True
+    frame_match = _ASAN_FRAME_FUNCTION_PATTERN.match(line)
+    if frame_match is not None:
+        from harnessminimizer.rust_support import is_rust_stdlib_or_panic_frame
+
+        body = frame_match.group("body")
+        if location is not None:
+            func = body[: body.find(location.group(0))].strip()
+        else:
+            func = re.sub(r"\s+\([^()]+\+0x[0-9a-fA-F]+\)\s*$", "", body).strip()
+        if is_rust_stdlib_or_panic_frame(func, loc_text):
+            return True
+    return False
 
 
 def normalize_crash_signature(signature: str, escape: bool = False) -> str:
@@ -76,6 +92,10 @@ def normalize_crash_signature(signature: str, escape: bool = False) -> str:
         if match.lastgroup == "address":
             parts.append(literal(signature[end:match.start()]))
             parts.append(r"0x[0-9a-fA-F]+")
+            end = match.end()
+        elif match.lastgroup == "rust_hash":
+            parts.append(literal(signature[end:match.start()]))
+            parts.append(r"::h[0-9a-f]{16}")
             end = match.end()
     parts.append(literal(signature[end:]))
     return "".join(parts)
