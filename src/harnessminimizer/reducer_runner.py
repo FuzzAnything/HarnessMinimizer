@@ -3034,6 +3034,20 @@ def apply_coverage_guided_slice(
         return harness_path
 
 
+def _is_reference_crash_exit(
+    returncode: int,
+    output: str = "",
+    harness_path: str | None = None,
+) -> bool:
+    if returncode == 77:
+        return True
+    is_rust = (bool(harness_path) and Path(harness_path).suffix == ".rs") or current_language() == RUST
+    if is_rust:
+        from harnessminimizer.rust_support import is_rust_crash_exit_code
+        return is_rust_crash_exit_code(returncode, output)
+    return False
+
+
 def _run_harness_for_crash_reference(
     output_bin: str,
     crash_input: str | None,
@@ -3186,7 +3200,7 @@ def _probe_reference_stack_depth_stability(
         except FileNotFoundError:
             pass
         output = proc.stdout + "\n" + proc.stderr
-        if proc.returncode != 77:
+        if not _is_reference_crash_exit(proc.returncode, output, harness_path):
             wall_ns = time.perf_counter_ns() - started_ns
             _update_stack_depth_stability_record(
                 symbolize=symbolize,
@@ -3286,7 +3300,7 @@ def _collect_symbolized_reference_traces(
                     harness_path=harness_path, require_location=True,
                 )
                 current_output = proc.stdout + "\n" + proc.stderr
-                if proc.returncode != 77:
+                if not _is_reference_crash_exit(proc.returncode, current_output, harness_path):
                     raise ValueError(f"Symbolized trace collection did not reproduce the crash (exit={proc.returncode})")
                 record(current_output)
                 samples_completed += 1
@@ -3327,7 +3341,7 @@ def _capture_crash_reference_with_evidence(
             output_bin, crash_input, symbolize=symbolize, link_flags=link_flags,
         )
         output = proc.stdout + "\n" + proc.stderr
-        if proc.returncode != 77:
+        if not _is_reference_crash_exit(proc.returncode, output, harness_path):
             return proc
         if symbolize:
             harness_location = extract_harness_crash_location(output, harness_path=harness_path)
@@ -3594,7 +3608,7 @@ def extract_crash_pattern_from_output(
         harness_path=harness_path,
     )
     output = proc.stdout + "\n" + proc.stderr
-    if proc.returncode != 77:
+    if not _is_reference_crash_exit(proc.returncode, output, harness_path):
         print("[!] Warning: No crash detected when running the harness. Output:\n" + output)
         set_reference_crash_patterns()
         set_normal_reference_stack_depth(None)
@@ -3643,7 +3657,7 @@ def extract_crash_pattern_from_output(
         require_location=record_symbolized_crash_location,
     )
     symbolized_output = symbolized_proc.stdout + "\n" + symbolized_proc.stderr
-    if symbolized_proc.returncode != 77:
+    if not _is_reference_crash_exit(symbolized_proc.returncode, symbolized_output, harness_path):
         if record_symbolized_trace_set:
             raise ValueError("Symbolized reference execution did not reproduce the crash required for trace collection")
         set_reference_crash_patterns(symbolize_0=crash_pattern)
@@ -3804,9 +3818,9 @@ def _empty_fdp_dump_mismatch(
     proc: subprocess.CompletedProcess[str], *, harness_path: str | None, symbolize: bool,
 ) -> str | None:
     """Check an empty recording against the existing crash oracle."""
-    if proc.returncode != 77:
-        return f"the recording run did not reproduce the crash (exit={proc.returncode})"
     output = proc.stdout + "\n" + proc.stderr
+    if not _is_reference_crash_exit(proc.returncode, output, harness_path):
+        return f"the recording run did not reproduce the crash (exit={proc.returncode})"
     pattern = (
         get_reference_crash_pattern_symbolize_1() if symbolize
         else get_reference_crash_pattern_symbolize_0()

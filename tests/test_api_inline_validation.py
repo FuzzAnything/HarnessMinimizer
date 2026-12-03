@@ -1,6 +1,7 @@
 from pathlib import Path
 from unittest.mock import patch
 
+import harnessminimizer.api as api
 from harnessminimizer.api import ADDITIONAL_HEADERS, inline_literals_in_reduced_harness
 from harnessminimizer.fdp_transform import InlineResult, InlineSkip
 from harnessminimizer.reducer_runner import POST_REDUCTION_VALIDATION_ATTEMPTS
@@ -635,3 +636,125 @@ def test_inline_literals_does_not_use_snapshot_unless_enabled(
 
     assert out == str(reduced)
     assert mock_load_trace.call_count == 1
+
+
+def test_reduction_attempt_recovers_from_post_clean_and_relocates_to_work_dir(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    source = work / "harness.tagged.c"
+    source.write_text("int seed_var = 0;\n", encoding="utf-8")
+    crash_input = tmp_path / "seed.bin"
+    crash_input.write_bytes(b"\x01")
+    reduced_out = work / "reduced_harness.c"
+
+    def fake_run_treereducer(*_args, **_kwargs):
+        reduced_out.write_text("// comment\nint kept = 1;\n", encoding="utf-8")
+        return str(reduced_out)
+
+    def fake_format(path: str) -> None:
+        Path(path).write_text("int broken_format = 1;\n", encoding="utf-8")
+
+    inline_calls: list[str] = []
+
+    def fake_inline(path: str, *_args, **_kwargs):
+        inline_calls.append(Path(path).read_text(encoding="utf-8"))
+        if len(inline_calls) == 1:
+            log = work / "reduced_harness.inline.c.validation.log"
+            log.write_text("failed after format\n", encoding="utf-8")
+            return api.PostReductionOutcome(str(path), validated=False, stage="final-output", log=str(log))
+        inlined_path = Path(path).with_name("reduced_harness.inline.c")
+        inlined_path.write_text("int recovered_ok = 1;\n", encoding="utf-8")
+        header_path = Path(path).with_name("harness_values.h")
+        header_path.write_text("#define HM_VAL 1\n", encoding="utf-8")
+        return api.PostReductionOutcome(str(inlined_path), (str(header_path),), validated=True)
+
+    monkeypatch.setattr(api, "get_work_dir", lambda: str(work))
+    monkeypatch.setattr(api, "run_treereducer", fake_run_treereducer)
+    monkeypatch.setattr(api, "format_reduced_harness", fake_format)
+    monkeypatch.setattr(api, "inline_literals_in_reduced_harness", fake_inline)
+    monkeypatch.setattr(api, "reset_poc_runtime_args", lambda: None)
+
+    config = api.ReductionConfig(
+        harness_path=str(source),
+        crash_input=str(crash_input),
+        work_dir=str(work),
+        compilation_mode=api.PHASE3_DIRECT,
+        symbolize=False,
+    )
+    outcome = api._reduction_attempt(
+        config, str(source), None, "fast pattern", None, None,
+    )
+
+    assert outcome.validated is True
+    assert len(inline_calls) == 2
+    assert inline_calls[1] == "int kept = 1;\n"
+    assert Path(outcome[0]).parent.resolve() == work.resolve()
+    assert Path(outcome[1][0]).parent.resolve() == work.resolve()
+    assert Path(outcome[0]).read_text(encoding="utf-8") == "int recovered_ok = 1;\n"
+
+
+def test_reduction_attempt_records_stage_diagnostics_on_persistent_failure(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    import subprocess
+
+    work = tmp_path / "work"
+    work.mkdir()
+    poc_out = work / "poc.out"
+    poc_out.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    poc_out.chmod(0o755)
+    source = work / "harness.tagged.c"
+    source.write_text("int seed_var = 0;\n", encoding="utf-8")
+    crash_input = tmp_path / "seed.bin"
+    crash_input.write_bytes(b"\x01")
+    reduced_out = work / "reduced_harness.c"
+
+    def fake_run_treereducer(*_args, **_kwargs):
+        reduced_out.write_text("// kept\nint stage_src = 1;\n", encoding="utf-8")
+        return str(reduced_out)
+
+    def fake_format(path: str) -> None:
+        Path(path).write_text("int   stage_src = 1;\n", encoding="utf-8")
+
+    def fake_inline(path: str, *_args, **_kwargs):
+        p = Path(path)
+        fallback = p.with_name(p.name)
+        fallback.write_text("int fallback_broken = 0;\n", encoding="utf-8")
+        log = work / "reduced_harness.c.validation.log"
+        log.write_text("Crash did not reproduce. Exit status: 0\n", encoding="utf-8")
+        return api.PostReductionOutcome(str(fallback), validated=False, stage="cleaned-fallback", log=str(log))
+
+    def fake_run_command(cmd, *_args, **_kwargs):
+        harness_arg = Path(cmd[1]).name
+        if "stage_post_restore" in harness_arg:
+            return subprocess.CompletedProcess(cmd, 77, stdout="ok", stderr="")
+        return subprocess.CompletedProcess(
+            cmd, 1, stdout="", stderr="Crash did not reproduce. Exit status: 0\n"
+        )
+
+    monkeypatch.setattr(api, "get_work_dir", lambda: str(work))
+    monkeypatch.setattr(api, "run_treereducer", fake_run_treereducer)
+    monkeypatch.setattr(api, "format_reduced_harness", fake_format)
+    monkeypatch.setattr(api, "inline_literals_in_reduced_harness", fake_inline)
+    monkeypatch.setattr(api, "reset_poc_runtime_args", lambda: None)
+    monkeypatch.setattr(api, "run_command", fake_run_command)
+
+    config = api.ReductionConfig(
+        harness_path=str(source),
+        crash_input=str(crash_input),
+        work_dir=str(work),
+        compilation_mode=api.PHASE3_DIRECT,
+        symbolize=False,
+    )
+    outcome = api._reduction_attempt(
+        config, str(source), None, "fast pattern", None, None,
+    )
+
+    assert outcome.validated is False
+    assert outcome.first_failing_stage == "post_clean"
+    assert outcome.stage_diagnostics_log is not None
+    assert Path(outcome.stage_diagnostics_log).is_file()
+    stages_json = work / "post_reduction_checkpoints" / "post_reduction_stages.json"
+    assert stages_json.is_file()

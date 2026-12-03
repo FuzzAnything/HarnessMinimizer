@@ -134,3 +134,23 @@ def test_cleanup_runs_before_format_and_inline_for_finished_or_timed_reduction(
 
     assert result[0] == str(source)
     assert order == ["reduction", "format", "inline", *(["checkpoint"] if budget else [])]
+
+
+def test_cleanup_preserves_fdp_callsite_markers_and_strips_other_comments(tmp_path: Path):
+    source = tmp_path / "reduced.c"
+    source.write_bytes(
+        b'// remove me\n'
+        b'/* remove block comment */\n'
+        b'/*FDP_ID:100000*/\n'
+        b'int x = /*FDP_ID:100001*/ fdp_val();\n'
+        b'/* FDP_ID: 100002 */\n'
+    )
+
+    clean_reduced_source(str(source), preserve_marker="FDP_ID")
+
+    cleaned = source.read_bytes()
+    assert b'// remove me' not in cleaned
+    assert b'/* remove block comment */' not in cleaned
+    assert b'/*FDP_ID:100000*/' in cleaned
+    assert b'/*FDP_ID:100001*/' in cleaned
+    assert b'/* FDP_ID: 100002 */' in cleaned

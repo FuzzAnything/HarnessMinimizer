@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,16 @@ from harnessminimizer.safe_files import replace_regular_file
 
 
 RUST_DIRECT_PLAN_FILE = "rust_direct_compile.json"
+RUST_CRASH_SIGNALS = frozenset(
+    {
+        -signal.SIGABRT,
+        -signal.SIGSEGV,
+        -signal.SIGBUS,
+        -signal.SIGILL,
+        -signal.SIGFPE,
+        -signal.SIGTRAP,
+    }
+)
 
 RUST_FDP_SOURCE = r'''//! Built-in zero-dependency structured fuzzer input consumer for Rust harnesses.
 
@@ -978,6 +989,7 @@ def _rust_driver_main_source(
         "            eprintln!(\"thread '{}' panicked at <unknown>:\\n{}\", name, payload);\n"
         "        }\n"
         "        eprintln!(\"stack backtrace:\\n{}\", std::backtrace::Backtrace::force_capture());\n"
+        "        let _ = std::io::Write::flush(&mut std::io::stderr());\n"
         "    }));\n"
     )
     if include_path is not None:
@@ -2027,10 +2039,23 @@ def inline_rust_direct_input(source: str, crash_bytes: bytes) -> str:
 # ---------------------------------------------------------------------------
 
 RUST_PANIC_NEW_PATTERN = re.compile(
-    r"thread '[^']*' panicked at (?P<location>[^\n:]+:\d+(?::\d+)?):\s*\n(?P<message>[^\n]+)"
+    r"thread '[^']*'(?:\s*\(\d+\))? panicked at (?P<location>[^\n:]+:\d+(?::\d+)?|<unknown>):"
+    r"(?:[ \t]*\r?\n(?P<message>[^\r\n]*)|[ \t]+(?P<inline_message>[^\r\n]+))"
 )
 RUST_PANIC_OLD_PATTERN = re.compile(
-    r"thread '[^']*' panicked at '(?P<message>[^']+)',\s*(?P<location>[^\n:]+:\d+(?::\d+)?)"
+    r"thread '[^']*'(?:\s*\(\d+\))? panicked at '(?P<message>[^']*)',\s*(?P<location>[^\n:]+:\d+(?::\d+)?)"
+)
+RUST_FATAL_RUNTIME_PATTERN = re.compile(
+    r"fatal runtime error:\s*(?P<message>[^\r\n]+)"
+)
+RUST_STACK_OVERFLOW_PATTERN = re.compile(
+    r"thread '[^']*'(?:\s*\(\d+\))? has overflowed its stack"
+)
+RUST_ALLOC_ERROR_PATTERN = re.compile(
+    r"memory allocation of \d+ bytes failed"
+)
+RUST_ABORTING_PANIC_PATTERN = re.compile(
+    r"(?:thread caused non-unwinding panic|thread panicked while panicking)\. aborting\."
 )
 RUST_BACKTRACE_FRAME_PATTERN = re.compile(
     r"^\s*(?P<num>\d+):\s+(?:(?P<addr>0x[0-9a-fA-F]+)\s+-\s+)?(?P<func>\S.*)$"
@@ -2198,27 +2223,71 @@ def extract_rust_panic_location(output: str) -> str | None:
     for pattern in (RUST_PANIC_NEW_PATTERN, RUST_PANIC_OLD_PATTERN):
         match = pattern.search(output)
         if match:
-            return match.group("location").strip()
+            location = match.group("location").strip()
+            if not location.startswith("<unknown>"):
+                return location
     return None
+
+
+def _generalize_rust_message(message: str) -> str:
+    """Generalize variable numbers/addresses inside Rust panic/abort messages."""
+    msg_tokens = re.sub(r"\b0x[0-9a-fA-F]+\b", "__HEX__", message)
+    msg_tokens = re.sub(r"\b\d+\b", "__NUM__", msg_tokens)
+    return re.escape(msg_tokens).replace("__HEX__", r"0x[0-9a-fA-F]+").replace("__NUM__", r"\d+")
 
 
 def extract_rust_panic_signature(output: str) -> str | None:
-    """Extract a stable regex matching a Rust panic location + message."""
-    for is_new, pattern in ((True, RUST_PANIC_NEW_PATTERN), (False, RUST_PANIC_OLD_PATTERN)):
-        match = pattern.search(output)
-        if match:
-            location = match.group("location").strip()
-            message = match.group("message").strip()
-            # Generalize variable numbers/addresses inside panic messages while
-            # anchoring the panic location and core message wording.
-            loc_re = re.escape(location)
-            msg_tokens = re.sub(r"\b0x[0-9a-fA-F]+\b", "__HEX__", message)
-            msg_tokens = re.sub(r"\b\d+\b", "__NUM__", msg_tokens)
-            msg_re = re.escape(msg_tokens).replace("__HEX__", r"0x[0-9a-fA-F]+").replace("__NUM__", r"\d+")
-            if is_new:
-                return rf"panicked at {loc_re}:\s*{msg_re}"
-            return rf"panicked at '{msg_re}',\s*{loc_re}"
+    """Extract a stable regex matching a Rust panic location + message or runtime abort."""
+    match = RUST_PANIC_NEW_PATTERN.search(output)
+    if match:
+        location = match.group("location").strip()
+        raw_message = match.group("message")
+        if raw_message is None:
+            raw_message = match.group("inline_message") or ""
+        message = raw_message.strip()
+        # Blank line before backtrace/note means empty panic message.
+        if message.lower() == "stack backtrace:" or message.lower().startswith("note: run with "):
+            message = ""
+        loc_re = re.escape(location)
+        if message:
+            return rf"panicked at {loc_re}:\s*{_generalize_rust_message(message)}"
+        if not location.startswith("<unknown>"):
+            return rf"panicked at {loc_re}:"
+
+    old_match = RUST_PANIC_OLD_PATTERN.search(output)
+    if old_match:
+        location = old_match.group("location").strip()
+        message = old_match.group("message").strip()
+        loc_re = re.escape(location)
+        msg_re = _generalize_rust_message(message)
+        return rf"panicked at '{msg_re}',\s*{loc_re}"
+
+    fatal_match = RUST_FATAL_RUNTIME_PATTERN.search(output)
+    if fatal_match:
+        msg_re = _generalize_rust_message(fatal_match.group("message").strip())
+        if msg_re:
+            return rf"fatal runtime error:\s*{msg_re}"
+
+    if RUST_STACK_OVERFLOW_PATTERN.search(output):
+        return r"has overflowed its stack"
+
+    if RUST_ALLOC_ERROR_PATTERN.search(output):
+        return r"memory allocation of \d+ bytes failed"
+
+    abort_match = RUST_ABORTING_PANIC_PATTERN.search(output)
+    if abort_match:
+        return re.escape(abort_match.group(0))
+
     return None
+
+
+def is_rust_crash_exit_code(returncode: int, output: str = "") -> bool:
+    """Return True when a Rust harness exited due to a reproduced panic or fatal crash."""
+    if returncode == 77 or returncode in RUST_CRASH_SIGNALS:
+        return True
+    if returncode == 101 and output and extract_rust_panic_signature(output) is not None:
+        return True
+    return False
 
 
 def extract_rust_backtrace_frames(

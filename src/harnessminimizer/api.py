@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import json
 import os
 from pathlib import Path
 import re
+
+from harnessminimizer import reducer_runner as _reducer_runner
 
 from harnessminimizer.safe_files import open_regular_file, replace_regular_file, copy_regular_file
 from harnessminimizer.process_supervisor import termination_guard
@@ -142,6 +145,8 @@ class ReductionResult:
     success: bool = True
     failure_reason: str | None = None
     validation_log: str | None = None
+    stage_diagnostics_log: str | None = None
+    first_failing_stage: str | None = None
 
 
 class PostReductionOutcome(tuple):
@@ -150,11 +155,15 @@ class PostReductionOutcome(tuple):
     def __new__(
         cls, path: str, headers: tuple[str, ...] = (), *, validated: bool = True,
         stage: str = "final-output", log: str | None = None,
+        stage_diagnostics_log: str | None = None,
+        first_failing_stage: str | None = None,
     ):
         result = super().__new__(cls, (path, headers))
         result.validated = validated
         result.stage = stage
         result.log = log
+        result.stage_diagnostics_log = stage_diagnostics_log
+        result.first_failing_stage = first_failing_stage
         return result
 
 
@@ -1285,6 +1294,187 @@ def inline_literals_in_reduced_harness(
     )
 
 
+def _extract_exec_exit_status(output: str) -> int | None:
+    match = re.search(r"Crash (?:did not reproduce|pattern did not match)\.\s*Exit status:\s*(-?\d+)", output)
+    if match:
+        return int(match.group(1))
+    return None
+
+
+def _run_stage_probe(
+    *,
+    stage_name: str,
+    harness_path: str,
+    crash_pattern: str,
+    crash_input: str,
+    compile_flags: str | None,
+    link_flags: str | None,
+    fdp_trace_file: str | None,
+    symbolize: bool,
+    pch_path: str | None = None,
+) -> dict[str, object]:
+    """Run one post-reduction candidate stage directly through crash_tester.py."""
+    cmd = [
+        get_crash_tester_path(),
+        harness_path,
+        crash_pattern or ".*",
+        "--crash-input", crash_input,
+        f"--compile-flags={compile_flags or ''}",
+        f"--link-flags={link_flags or ''}",
+        "--evidence-attempts", "1",
+    ]
+    if fdp_trace_file:
+        cmd.extend(["--fdp-trace", fdp_trace_file])
+    if pch_path:
+        cmd.extend(["--pch", "--pch-path", pch_path])
+    else:
+        cmd.append("--single-step")
+    if symbolize:
+        cmd.append("--symbolize")
+        try:
+            cmd.extend(_reducer_runner.reference_trace_tester_args())
+        except ValueError:
+            pass
+        if not _reducer_runner.SYMBOLIZED_TRACE_REQUIRED:
+            cmd.extend(_reducer_runner.stack_depth_tester_args(symbolized=True))
+        cmd.extend(_reducer_runner.symbolized_crash_location_tester_args())
+        cmd.extend(_reducer_runner.ubsan_pattern_variation_tester_args())
+    else:
+        cmd.extend(_reducer_runner.dynamic_crash_site_tester_args())
+        cmd.extend(_reducer_runner.stack_depth_tester_args(symbolized=False))
+    cmd.extend(source_alias_tester_args())
+    append_exec_timeout_tester_args(cmd)
+    proc = run_command(cmd, f"Stage diagnostic probe ({stage_name}) failed", ignore_errors=True)
+    combined = f"{proc.stdout}\n{proc.stderr}"
+    exec_status = _extract_exec_exit_status(combined)
+    return {
+        "stage": stage_name,
+        "source": harness_path,
+        "mode": "pch" if pch_path else PHASE3_DIRECT,
+        "fdp_replay": bool(fdp_trace_file),
+        "tester_returncode": proc.returncode,
+        "preserved": proc.returncode == 77,
+        "exec_exit_status": 77 if proc.returncode == 77 else exec_status,
+        "output_tail": combined[-2048:],
+    }
+
+
+def _collect_post_reduction_stage_diagnostics(
+    *,
+    config: ReductionConfig,
+    work_dir: Path,
+    checkpoints_dir: Path,
+    stage_paths: dict[str, Path | None],
+    outcome: PostReductionOutcome,
+    fdp_trace_file: str | None,
+    crash_pattern_symbolize_0: str,
+    crash_pattern_symbolize_1: str | None,
+    compile_flags: str | None,
+) -> tuple[str | None, str | None]:
+    """Identify the earliest post-reduction transform where crash preservation stopped."""
+    if not config.crash_input or not Path(config.crash_input).is_file():
+        return None, None
+    poc_out = work_dir / "poc.out"
+    if not poc_out.is_file() or not os.access(poc_out, os.X_OK):
+        return None, None
+
+    crash_pattern = (
+        crash_pattern_symbolize_1 if config.symbolize and crash_pattern_symbolize_1
+        else crash_pattern_symbolize_0
+    )
+    probes: list[tuple[str, Path, str | None, str | None]] = []
+    engine_meta_path = work_dir / "reduction_engine.json"
+    suffix = language_for_path(config.harness_path).suffix
+    if config.compilation_mode == _reducer_runner.PHASE3_PCH and engine_meta_path.is_file():
+        pch_file = work_dir / _reducer_runner.PCH_PREFIX_FILE_NAME
+        if pch_file.is_file():
+            try:
+                engine_meta = json.loads(engine_meta_path.read_text(encoding="utf-8"))
+                engine_dir = Path(str(engine_meta.get("engine_directory") or ""))
+                raw_candidate = engine_dir / "output" / f"candidate{suffix}"
+                if raw_candidate.is_file():
+                    probes.append(("perses_raw_pch", raw_candidate, fdp_trace_file, str(pch_file)))
+            except (OSError, ValueError, TypeError):
+                pass
+
+    previous_src: Path | None = None
+    for stage_name in ("post_restore", "post_clean", "post_format"):
+        candidate = stage_paths.get(stage_name)
+        if candidate is None or not candidate.is_file():
+            continue
+        if previous_src is not None and candidate_files_match(str(previous_src), str(candidate)):
+            continue
+        probes.append((stage_name, candidate, fdp_trace_file, None))
+        previous_src = candidate
+
+    fallback_path = Path(outcome[0])
+    inline_path = (
+        Path(config.work_dir or str(work_dir)) / f"reduced_harness.inline{suffix}"
+        if suffix == ".rs"
+        else fallback_path.with_suffix(f".inline{suffix}")
+    )
+    if (
+        inline_path.is_file()
+        and inline_path.resolve() != fallback_path.resolve()
+        and not candidate_files_match(str(inline_path), str(fallback_path))
+    ):
+        probes.append(("inline_final", inline_path, None, None))
+    if fallback_path.is_file():
+        probes.append((outcome.stage, fallback_path, None, None))
+
+    if not probes:
+        return None, None
+
+    records: list[dict[str, object]] = []
+    first_failing: str | None = None
+    for stage_name, candidate, replay_file, pch_path in probes:
+        record = _run_stage_probe(
+            stage_name=stage_name,
+            harness_path=str(candidate),
+            crash_pattern=crash_pattern,
+            crash_input=config.crash_input,
+            compile_flags=compile_flags,
+            link_flags=config.link_flags,
+            fdp_trace_file=replay_file,
+            symbolize=config.symbolize,
+            pch_path=pch_path,
+        )
+        records.append(record)
+        if first_failing is None and not record["preserved"]:
+            first_failing = stage_name
+
+    checkpoints_dir.mkdir(parents=True, exist_ok=True)
+    json_path = checkpoints_dir / "post_reduction_stages.json"
+    log_path = checkpoints_dir / "post_reduction_stages.log"
+    json_path.write_text(
+        json.dumps({"first_failing_stage": first_failing, "stages": records}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    lines = [
+        "===== HarnessMinimizer post-reduction stage attribution =====",
+        f"first_failing_stage: {first_failing or '<none>'}",
+    ]
+    for rec in records:
+        lines.append(
+            f"- {rec['stage']}: preserved={rec['preserved']} mode={rec['mode']} "
+            f"fdp_replay={rec['fdp_replay']} tester_rc={rec['tester_returncode']} "
+            f"exec_status={rec['exec_exit_status']} source={rec['source']}"
+        )
+    for rec in records:
+        if not rec["preserved"]:
+            lines.extend(["", f"--- {rec['stage']} failure tail ---", str(rec["output_tail"]).strip()])
+    lines.append("===== end post-reduction stage attribution =====")
+    summary_text = "\n".join(lines) + "\n"
+    log_path.write_text(summary_text, encoding="utf-8")
+    if outcome.log:
+        outcome_log = Path(outcome.log)
+        if outcome_log.is_file() and not outcome_log.is_symlink():
+            with outcome_log.open("a", encoding="utf-8") as handle:
+                handle.write("\n" + summary_text)
+    print(f"[!] Post-reduction stage attribution recorded ({first_failing or 'none'}): {log_path}")
+    return str(log_path), first_failing
+
+
 def _reduction_attempt(
     config: ReductionConfig, tagged_harness_file: str, fdp_trace_file: str | None,
     crash_pattern_symbolize_0: str, recorded_symbolized_pattern: str | None,
@@ -1311,18 +1501,34 @@ def _reduction_attempt(
         tool=config.tool,
         reduction_timeout_seconds=config.reduction_timeout_seconds,
     )
+    work_dir_path = Path(get_work_dir())
+    checkpoints_dir = work_dir_path / "post_reduction_checkpoints"
+    suffix = language_for_path(reduced_harness).suffix
+
+    def _snapshot_stage(stage_name: str, src_path: str) -> Path | None:
+        src = Path(src_path)
+        if not src.is_file() or src.is_symlink():
+            return None
+        checkpoints_dir.mkdir(parents=True, exist_ok=True)
+        dst = checkpoints_dir / f"{stage_name}{suffix}"
+        copy_regular_file(src, dst, skip_empty=False, create_parent=True)
+        return dst
+
     if protection is not None:
         protection.restore_file(reduced_harness)
         if config.snapshot:
             protection.restore_file(get_last_interesting_file())
+    stage_post_restore = _snapshot_stage("stage_post_restore", reduced_harness)
     # PCH includes and temporary macro definitions have been restored by the
     # reducer runner. Clean the source before formatting and crash validation.
-    clean_reduced_source(reduced_harness)
+    clean_reduced_source(reduced_harness, preserve_marker=config.marker)
     if config.snapshot:
         last_interesting = Path(get_last_interesting_file())
         if last_interesting.is_file() and not last_interesting.is_symlink():
-            clean_reduced_source(str(last_interesting))
+            clean_reduced_source(str(last_interesting), preserve_marker=config.marker)
+    stage_post_clean = _snapshot_stage("stage_post_clean", reduced_harness)
     format_reduced_harness(reduced_harness)
+    stage_post_format = _snapshot_stage("stage_post_format", reduced_harness)
     if config.debug:
         print(
             "[DEBUG] Recording direct post-reduction validation for the "
@@ -1380,6 +1586,107 @@ def _reduction_attempt(
         auto_var_init_pattern_fallback=config.auto_var_init_pattern,
         marker=config.marker,
     )
+    if not getattr(outcome, "validated", True):
+        # Recover an earlier pre-format or pre-cleanup checkpoint if formatting or
+        # comment stripping changed crash behavior.
+        recovery_candidates: list[tuple[str, Path | None, Path | None]] = [
+            ("post-clean", stage_post_clean, stage_post_format),
+            ("post-restore", stage_post_restore, stage_post_clean),
+        ]
+        for label, earlier, later in recovery_candidates:
+            if (
+                earlier is None
+                or later is None
+                or not earlier.is_file()
+                or candidate_files_match(str(earlier), str(later))
+            ):
+                continue
+            print(
+                f"[!] Final validation failed after {label}; retrying inlining/validation "
+                f"from {label} checkpoint: {earlier}"
+            )
+            recover_path = checkpoints_dir / f"recover_{label.replace('-', '_')}{suffix}"
+            copy_regular_file(earlier, recover_path, skip_empty=False, create_parent=True)
+            reset_poc_runtime_args()
+            recovered = inline_literals_in_reduced_harness(
+                str(recover_path),
+                fdp_trace_file,
+                recorded_symbolized_pattern,
+                config.crash_input,
+                compile_flags,
+                config.link_flags,
+                config.start_id,
+                compilation_mode=validation_compilation_mode,
+                snapshot=False,
+                crash_pattern_symbolize_0=crash_pattern_symbolize_0,
+                symbolize=config.symbolize,
+                auto_var_init_pattern_fallback=config.auto_var_init_pattern,
+                marker=config.marker,
+            )
+            if getattr(recovered, "validated", True):
+                recovered_src = Path(recovered[0])
+                recovered_headers = tuple(recovered[1])
+                if (
+                    recovered_src.is_file()
+                    and recovered_src.parent.resolve() == checkpoints_dir.resolve()
+                ):
+                    target_name = (
+                        f"reduced_harness.inline{suffix}"
+                        if ".inline" in recovered_src.name
+                        else Path(reduced_harness).name
+                    )
+                    target_path = work_dir_path / target_name
+                    copy_regular_file(recovered_src, target_path, skip_empty=False, create_parent=True)
+                    relocated_headers: list[str] = []
+                    for header in recovered_headers:
+                        header_path = Path(header)
+                        if (
+                            header_path.is_file()
+                            and header_path.parent.resolve() == checkpoints_dir.resolve()
+                        ):
+                            dest_header = work_dir_path / header_path.name
+                            copy_regular_file(
+                                header_path, dest_header, skip_empty=False, create_parent=True
+                            )
+                            relocated_headers.append(str(dest_header))
+                        else:
+                            relocated_headers.append(str(header_path))
+                    recovered = PostReductionOutcome(
+                        str(target_path),
+                        tuple(relocated_headers),
+                        validated=recovered.validated,
+                        stage=recovered.stage,
+                        log=recovered.log,
+                        stage_diagnostics_log=getattr(recovered, "stage_diagnostics_log", None),
+                        first_failing_stage=getattr(recovered, "first_failing_stage", None),
+                    )
+                outcome = recovered
+                break
+    if not getattr(outcome, "validated", True):
+        stage_log_path, first_failing_stage = _collect_post_reduction_stage_diagnostics(
+            config=config,
+            work_dir=work_dir_path,
+            checkpoints_dir=checkpoints_dir,
+            stage_paths={
+                "post_restore": stage_post_restore,
+                "post_clean": stage_post_clean,
+                "post_format": stage_post_format,
+            },
+            outcome=outcome,
+            fdp_trace_file=fdp_trace_file,
+            crash_pattern_symbolize_0=crash_pattern_symbolize_0,
+            crash_pattern_symbolize_1=crash_pattern_symbolize_1,
+            compile_flags=compile_flags,
+        )
+        outcome = PostReductionOutcome(
+            outcome[0],
+            outcome[1],
+            validated=outcome.validated,
+            stage=outcome.stage,
+            log=outcome.log,
+            stage_diagnostics_log=stage_log_path,
+            first_failing_stage=first_failing_stage,
+        )
     if config.reduction_timeout_seconds is not None and getattr(outcome, "validated", True):
         _finalize_budget_checkpoint(outcome[0])
     return outcome
@@ -1595,11 +1902,17 @@ def _reduce_with_config(config: ReductionConfig) -> ReductionResult:
         outcome = attempt(tagged_harness_file, compile_flags)
     post_inline_harness, generated_headers = outcome
     if not getattr(outcome, "validated", True):
+        first_stage = getattr(outcome, "first_failing_stage", None)
+        failure_reason = f"Reduction output failed validation at stage {outcome.stage}."
+        if first_stage:
+            failure_reason += f" First failing post-reduction stage: {first_stage}."
         return ReductionResult(
             reduced_harness=post_inline_harness, tagged_harness=tagged_harness_file,
             fdp_trace=fdp_trace_file, generated_headers=generated_headers, success=False,
-            failure_reason=f"Reduction output failed validation at stage {outcome.stage}.",
+            failure_reason=failure_reason,
             validation_log=outcome.log,
+            stage_diagnostics_log=getattr(outcome, "stage_diagnostics_log", None),
+            first_failing_stage=first_stage,
         )
     return ReductionResult(
         reduced_harness=post_inline_harness,

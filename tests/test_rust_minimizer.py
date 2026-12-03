@@ -1237,6 +1237,125 @@ class TestRustApiPipelineMocked(unittest.TestCase):
             self.assertIn(f"foo={fake_rlib}", cmd_used)
             self.assertIn(f"foo={fake_rmeta}", cmd_used)
 
+    def test_rust_panic_tid_runtime_aborts_and_exit_codes(self):
+        import signal
+
+        tid_output = (
+            "thread 'main' (12345) panicked at src/parser.rs:42:9:\n"
+            "index out of bounds: the len is 3 but the index is 99\n"
+            "stack backtrace:\n"
+        )
+        self.assertEqual(
+            rust_support.extract_rust_panic_location(tid_output),
+            "src/parser.rs:42:9",
+        )
+        tid_sig = rust_support.extract_rust_panic_signature(tid_output)
+        self.assertIsNotNone(tid_sig)
+        self.assertRegex(tid_output, tid_sig)
+
+        unknown_output = (
+            "thread '<unnamed>' panicked at <unknown>:0:0:\n"
+            "explicit panic\n"
+        )
+        self.assertIsNone(rust_support.extract_rust_panic_location(unknown_output))
+
+        empty_msg_output = (
+            "thread 'main' (99) panicked at src/empty.rs:10:5:\n"
+            "\n"
+            "stack backtrace:\n"
+        )
+        empty_sig = rust_support.extract_rust_panic_signature(empty_msg_output)
+        self.assertEqual(empty_sig, r"panicked at src/empty\.rs:10:5:")
+        self.assertRegex(empty_msg_output, empty_sig)
+
+        inline_output = "thread 'main' (9) panicked at src/inline.rs:8:3: bad input 0xdeadbeef\n"
+        inline_sig = rust_support.extract_rust_panic_signature(inline_output)
+        self.assertIsNotNone(inline_sig)
+        self.assertRegex("panicked at src/inline.rs:8:3: bad input 0x1234", inline_sig)
+
+        non_unwind = "thread caused non-unwinding panic. aborting.\n"
+        self.assertEqual(
+            rust_support.extract_rust_panic_signature(non_unwind),
+            re.escape("thread caused non-unwinding panic. aborting."),
+        )
+        fatal_out = "fatal runtime error: Rust cannot catch foreign exceptions\n"
+        self.assertRegex(fatal_out, rust_support.extract_rust_panic_signature(fatal_out))
+        overflow_out = "thread 'main' has overflowed its stack\n"
+        self.assertRegex(overflow_out, rust_support.extract_rust_panic_signature(overflow_out))
+        oom_out = "memory allocation of 1048576 bytes failed\n"
+        self.assertRegex(
+            "memory allocation of 2048 bytes failed",
+            rust_support.extract_rust_panic_signature(oom_out),
+        )
+
+        self.assertTrue(rust_support.is_rust_crash_exit_code(77, ""))
+        self.assertTrue(rust_support.is_rust_crash_exit_code(-signal.SIGABRT, ""))
+        self.assertTrue(rust_support.is_rust_crash_exit_code(-signal.SIGSEGV, ""))
+        self.assertTrue(rust_support.is_rust_crash_exit_code(101, tid_output))
+        self.assertFalse(rust_support.is_rust_crash_exit_code(101, "compile error"))
+        self.assertFalse(rust_support.is_rust_crash_exit_code(1, tid_output))
+        self.assertFalse(rust_support.is_rust_crash_exit_code(0, tid_output))
+
+        self.assertTrue(reducer_runner._is_reference_crash_exit(-signal.SIGABRT, "", "harness.rs"))
+        self.assertFalse(reducer_runner._is_reference_crash_exit(-signal.SIGABRT, "", "harness.c"))
+
+    def test_real_rustc_non_unwinding_sigabrt_via_crash_tester(self):
+        import shutil
+        import subprocess
+
+        rustc = shutil.which("rustc")
+        if not rustc:
+            self.skipTest("rustc is not available in PATH")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Cargo.toml").write_text(
+                '[package]\nname = "dummy_crate"\nversion = "0.1.0"\nedition = "2021"\n',
+                encoding="utf-8",
+            )
+            (root / "src").mkdir()
+            (root / "src" / "lib.rs").write_text("pub fn noop() {}\n", encoding="utf-8")
+            harness = root / "harness.rs"
+            harness.write_text(
+                'extern "C" fn trigger() {\n'
+                '    panic!("non unwinding test boom");\n'
+                '}\n'
+                '#[no_mangle]\n'
+                'pub extern "C" fn LLVMFuzzerTestOneInput(data: *const u8, size: usize) -> i32 {\n'
+                '    if size > 0 && !data.is_null() {\n'
+                '        trigger();\n'
+                '    }\n'
+                '    0\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            seed = root / "seed.bin"
+            seed.write_bytes(b"A")
+            compile_flags = (
+                f"--rust-project-dir={root} "
+                f"--rust-target-dir={root / 'target'} "
+                "--rust-no-asan"
+            )
+            tester = REPO_ROOT / "tests" / "crash_tester.py"
+            env = {**os.environ, "PYTHONPATH": str(SRC_DIR)}
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(tester),
+                    str(harness),
+                    "panicked at",
+                    "--crash-input",
+                    str(seed),
+                    f"--compile-flags={compile_flags}",
+                    "--single-step",
+                ],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 77, proc.stdout + proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

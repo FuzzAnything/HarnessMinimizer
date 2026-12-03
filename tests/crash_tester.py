@@ -1030,7 +1030,12 @@ def _evaluate_candidate_crash(
             )
         args._debug_first_stack_trace = extract_first_sanitizer_stack_trace(run_log)
 
-    if status != 77:
+    if source_language(args) == RUST:
+        from harnessminimizer.rust_support import is_rust_crash_exit_code
+        crash_exit = is_rust_crash_exit_code(status, run_log)
+    else:
+        crash_exit = status == 77
+    if not crash_exit:
         print(
             f"Crash did not reproduce. Exit status: {status}\n"
             f"Execution log:\n{run_log}"

@@ -2,6 +2,7 @@
 
 from collections import deque
 from pathlib import Path
+import re
 
 from harnessminimizer.source_language import RUST, language_for_path
 
@@ -9,13 +10,14 @@ from harnessminimizer.source_language import RUST, language_for_path
 _WHITESPACE = frozenset(b" \t\r\f\v")
 
 
-def clean_reduced_source(path: str) -> None:
+def clean_reduced_source(path: str, *, preserve_marker: str | None = "FDP_ID") -> None:
     """Delete whole comment lines, leaving all existing blank lines untouched.
 
     Tree-sitter distinguishes comments from comment-shaped text in raw strings
     for C/C++, while Rust uses a dedicated pure-Python comment/string scanner.
     A block comment touching code on either end is kept intact, including its
     interior lines, so deleting a line cannot leave a stray ``/*`` or ``*/``.
+    Standalone callsite marker comments (e.g., ``/*FDP_ID:100000*/``) are kept.
     """
     source_path = Path(path)
     source = source_path.read_bytes()
@@ -60,6 +62,11 @@ def clean_reduced_source(path: str) -> None:
         line_starts.append(position)
         position += len(line) + 1
 
+    marker_re = (
+        re.compile(rb"/\*\s*" + re.escape(preserve_marker.encode("utf-8")) + rb":\s*-?[0-9]+\s*\*/")
+        if preserve_marker
+        else None
+    )
     continued_rows = {
         row for row in range(1, len(lines))
         if lines[row - 1].rstrip(b" \t\r").endswith(b"\\")
@@ -67,10 +74,16 @@ def clean_reduced_source(path: str) -> None:
     removable = []
     for row, line in enumerate(lines):
         start = line_starts[row]
-        removable.append(row not in continued_rows and bool(line_comments[row]) and all(
-            byte in _WHITESPACE or comment_bytes[start + column]
-            for column, byte in enumerate(line)
-        ))
+        has_marker = marker_re is not None and marker_re.search(line) is not None
+        removable.append(
+            row not in continued_rows
+            and bool(line_comments[row])
+            and not has_marker
+            and all(
+                byte in _WHITESPACE or comment_bytes[start + column]
+                for column, byte in enumerate(line)
+            )
+        )
 
     # If one line of a comment must stay, keep the whole comment. This also
     # handles several adjacent comment tokens on one otherwise empty line.
