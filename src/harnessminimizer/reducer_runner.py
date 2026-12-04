@@ -2500,48 +2500,97 @@ def _is_rust_runtime_line(line: str, location: str) -> bool:
     return is_rust_runtime_frame(func, location)
 
 
+def _has_non_abort_sanitizer_error(output: str) -> bool:
+    """Return True when output reports a non-ABRT sanitizer/assert error."""
+    if ABORT_ASSERT_LOCATION_PATTERN.search(output):
+        return True
+    asan_match = ASAN_SUMMARY_PATTERN.search(output) or ASAN_ERROR_PATTERN.search(output)
+    if asan_match and asan_match.group(1).upper() != "ABRT":
+        return True
+    return any(
+        pattern.search(output)
+        for pattern in (
+            LEAK_PATTERN,
+            RUNTIME_ERROR_PATTERN,
+            UBSAN_PATTERN,
+            ABSL_CHECK_PATTERN,
+        )
+    )
+
+
+def _resolve_rust_panic_location(panic_loc: str, trace_locations: list[str]) -> str:
+    """Canonicalize a relative Rust panic location against target stack frames or disk."""
+    loc_path, sep, loc_rest = panic_loc.partition(":")
+    if loc_path.startswith("/"):
+        return panic_loc
+
+    from harnessminimizer.source_alias import (
+        _matches_equivalent_rust_location,
+        _parse_literal_rs_coord,
+    )
+
+    panic_coord = _parse_literal_rs_coord(panic_loc)
+    panic_pattern = re.escape(panic_loc)
+    for candidate in trace_locations:
+        if not candidate.startswith("/"):
+            continue
+        if not _matches_equivalent_rust_location(panic_pattern, candidate):
+            continue
+        if panic_coord is not None and panic_coord[2] is not None:
+            cand_coord = _parse_literal_rs_coord(candidate)
+            if cand_coord is None or cand_coord[2] != panic_coord[2]:
+                continue
+        return candidate
+
+    if loc_path and os.path.isfile(loc_path):
+        return (
+            f"{os.path.abspath(loc_path)}{sep}{loc_rest}"
+            if sep
+            else os.path.abspath(loc_path)
+        )
+    return panic_loc
+
+
 def extract_symbolized_crash_location(
     output: str,
     harness_path: str | None = None,
 ) -> str | None:
-    """Return the best target source location from the symbolized pre-harness trace.
+    """Return the best target source location from the symbolized crash report.
 
-    Traces that contain only generic libc/abort, sanitizer wrapper, or Rust
-    runtime frames provide insufficient target crash evidence and return None.
+    For Rust panics (when no non-ABRT sanitizer error is present), a valid
+    non-harness, non-runtime ``panicked at`` location takes precedence over
+    arbitrary stack-frame ordering so crash-location identity remains stable
+    across replays. Traces that contain only generic libc/abort, sanitizer
+    wrapper, or Rust runtime frames (without a target panic location) return None.
     """
+    trace_locations: list[str] = []
     trace = extract_stack_trace(output, harness_path=harness_path)
     if trace:
         for line in trace.splitlines():
             location = _find_frame_source_location(line)
-            if location:
-                if (
-                    not _is_generic_abort_frame(line, location)
-                    and not _is_generic_sanitizer_wrapper_frame(line, location)
-                    and not _is_rust_runtime_line(line, location)
-                    and not is_runtime_frame(line)
-                ):
-                    return location
+            if (
+                location
+                and not _is_generic_abort_frame(line, location)
+                and not _is_generic_sanitizer_wrapper_frame(line, location)
+                and not _is_rust_runtime_line(line, location)
+                and not is_runtime_frame(line)
+            ):
+                trace_locations.append(location)
 
     from harnessminimizer.rust_support import extract_rust_panic_location, is_rust_runtime_frame
 
-    panic_loc = extract_rust_panic_location(output)
-    if panic_loc:
-        loc_path, sep, loc_rest = panic_loc.partition(":")
-        if loc_path and not os.path.isabs(loc_path) and os.path.isfile(loc_path):
-            panic_loc = (
-                f"{os.path.abspath(loc_path)}{sep}{loc_rest}"
-                if sep
-                else os.path.abspath(loc_path)
-            )
-    if (
-        panic_loc
-        and not _frame_matches_harness_source(panic_loc, harness_path)
-        and not _is_generic_abort_frame("", panic_loc)
-        and not _is_generic_sanitizer_wrapper_frame("", panic_loc)
-        and not is_rust_runtime_frame("", panic_loc)
-    ):
-        return panic_loc
-    return None
+    if not _has_non_abort_sanitizer_error(output):
+        panic_loc = extract_rust_panic_location(output)
+        if (
+            panic_loc
+            and not _frame_matches_harness_source(panic_loc, harness_path)
+            and not _is_generic_abort_frame("", panic_loc)
+            and not _is_generic_sanitizer_wrapper_frame("", panic_loc)
+            and not is_rust_runtime_frame("", panic_loc)
+        ):
+            return _resolve_rust_panic_location(panic_loc, trace_locations)
+
+    return trace_locations[0] if trace_locations else None
 
 
 def extract_harness_crash_location(

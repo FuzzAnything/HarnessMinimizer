@@ -11,7 +11,7 @@ import pytest
 
 from harnessminimizer import reducer_runner as runner
 from harnessminimizer.crash_evidence import EvidenceResult
-from harnessminimizer.source_alias import SourceAliases
+from harnessminimizer.source_alias import SourceAliases, matches_crash_location
 from harnessminimizer.symbolized_trace import (
     TRACE_SET_ENV, SymbolizedTraceReference, extract_stack_trace, normalize_crash_signature,
 )
@@ -450,3 +450,65 @@ def test_extract_stack_trace_falls_back_when_asan_frames_unsymbolized_and_normal
     norm_regex = normalize_crash_signature(trace, escape=True)
     different_hash_trace = trace.replace("1122334455667788", "fedcba9876543210").strip()
     assert re.fullmatch(norm_regex, different_hash_trace)
+
+
+def test_collector_accepts_reordered_rust_stack_frames_with_stable_panic_location(collection_state):
+    runner.set_reference_crash_patterns(symbolize_0=r"panicked at", symbolize_1=r"panicked at")
+    initial_output = (
+        "thread 'main' panicked at rkyv/src/iter.rs:272:37:\n"
+        "boom\n"
+        "stack backtrace:\n"
+        "   0: rkyv::iter::step\n"
+        "             at /src/rkyv/rkyv/src/iter.rs:43:29\n"
+        "   1: rkyv::iter::panic_site\n"
+        "             at /src/rkyv/rkyv/src/iter.rs:272:37\n"
+    )
+    reordered_output = (
+        "thread 'main' panicked at rkyv/src/iter.rs:272:37:\n"
+        "boom\n"
+        "stack backtrace:\n"
+        "   0: rkyv::iter::panic_site\n"
+        "             at /src/rkyv/rkyv/src/iter.rs:272:37\n"
+        "   1: rkyv::iter::step\n"
+        "             at /src/rkyv/rkyv/src/iter.rs:43:29\n"
+    )
+    omitted_frame_output = (
+        "thread 'main' panicked at rkyv/src/iter.rs:272:37:\n"
+        "boom\n"
+        "stack backtrace:\n"
+        "   0: rkyv::iter::step\n"
+        "             at /src/rkyv/rkyv/src/iter.rs:43:29\n"
+    )
+
+    assert (
+        runner.extract_symbolized_crash_location(initial_output, harness_path="/tmp/harness_000.rs")
+        == "/src/rkyv/rkyv/src/iter.rs:272:37"
+    )
+    assert (
+        runner.extract_symbolized_crash_location(reordered_output, harness_path="/tmp/harness_000.rs")
+        == "/src/rkyv/rkyv/src/iter.rs:272:37"
+    )
+
+    recorded_pattern = runner._record_symbolized_reference_crash_location(
+        initial_output, "/tmp/harness_000.rs", required=True,
+    )
+    assert recorded_pattern == re.escape("/src/rkyv/rkyv/src/iter.rs:272:37")
+
+    with patch.object(runner, "run_command", return_value=subprocess.CompletedProcess([], 0, "", "")), patch.object(
+        runner, "_capture_crash_reference_with_evidence",
+        return_value=subprocess.CompletedProcess([], 77, "", reordered_output),
+    ):
+        reference = runner._collect_symbolized_reference_traces(
+            "/tmp/harness_000.rs", "seed", compile_flags=None, link_flags=None, initial_output=initial_output,
+        )
+
+    assert reference.samples_completed == 3
+    assert len(reference.normalized_patterns) == 2
+    assert reference.evaluate(initial_output, "/tmp/harness_000.rs")[0] is EvidenceResult.MATCH
+    assert reference.evaluate(reordered_output, "/tmp/harness_000.rs")[0] is EvidenceResult.MATCH
+
+    omitted_location = runner.extract_symbolized_crash_location(
+        omitted_frame_output, harness_path="/tmp/harness_000.rs"
+    )
+    assert omitted_location == "rkyv/src/iter.rs:272:37"
+    assert matches_crash_location(recorded_pattern, omitted_location)

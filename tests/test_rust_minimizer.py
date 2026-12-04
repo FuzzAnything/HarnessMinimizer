@@ -1417,6 +1417,99 @@ class TestRustApiPipelineMocked(unittest.TestCase):
             finally:
                 os.chdir(old_cwd)
 
+    def test_rust_panic_location_precedence_and_sanitizer_guards(self):
+        # 1. Reordered frames with panicked at (relative and absolute, with or without ASan ABRT)
+        #    consistently resolve to the panicked at target coordinate.
+        reordered_rel = (
+            "thread 'main' panicked at rkyv/src/iter.rs:272:37:\n"
+            "explicit panic\n"
+            "stack backtrace:\n"
+            "   0: rkyv::iter::step\n"
+            "             at /src/rkyv/rkyv/src/iter.rs:43:29\n"
+            "   1: rkyv::iter::panic_site\n"
+            "             at /src/rkyv/rkyv/src/iter.rs:272:37\n"
+            "==123==ERROR: AddressSanitizer: ABRT on unknown address\n"
+            "    #0 0xaaa in raise raise.c:51:13\n"
+            "SUMMARY: AddressSanitizer: ABRT\n"
+        )
+        self.assertEqual(
+            reducer_runner.extract_symbolized_crash_location(reordered_rel, harness_path="/out/harness_000.rs"),
+            "/src/rkyv/rkyv/src/iter.rs:272:37",
+        )
+
+        reordered_abs = reordered_rel.replace(
+            "panicked at rkyv/src/iter.rs:272:37:",
+            "panicked at /src/rkyv/rkyv/src/iter.rs:272:37:",
+        ).replace("==123==ERROR: AddressSanitizer: ABRT on unknown address\n", "").replace("SUMMARY: AddressSanitizer: ABRT\n", "")
+        self.assertEqual(
+            reducer_runner.extract_symbolized_crash_location(reordered_abs, harness_path="/out/harness_000.rs"),
+            "/src/rkyv/rkyv/src/iter.rs:272:37",
+        )
+
+        # 2. Real non-ABRT ASan memory error preserves ASan target stack frame over earlier panic text.
+        asan_heap_overflow = (
+            "thread 'main' panicked at rkyv/src/iter.rs:272:37:\n"
+            "stale panic banner\n"
+            "==456==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x602000000010\n"
+            "    #0 0xbbb in rkyv::iter::bad_read /src/rkyv/rkyv/src/iter.rs:43:29\n"
+            "    #1 0xccc in hm_rust_harness::harness::fuzz_target /out/harness_000.rs:10:5\n"
+            "SUMMARY: AddressSanitizer: heap-buffer-overflow\n"
+        )
+        self.assertEqual(
+            reducer_runner.extract_symbolized_crash_location(asan_heap_overflow, harness_path="/out/harness_000.rs"),
+            "/src/rkyv/rkyv/src/iter.rs:43:29",
+        )
+
+        # 3. Runtime stdlib panicked at location falls back to the first target stack frame.
+        stdlib_panic = (
+            "thread 'main' panicked at /rustc/abc/library/core/src/slice/index.rs:101:5:\n"
+            "index out of bounds\n"
+            "stack backtrace:\n"
+            "   0: core::slice::index::slice_end_index_len_fail\n"
+            "             at /rustc/abc/library/core/src/slice/index.rs:101:5\n"
+            "   1: rkyv::iter::step\n"
+            "             at /src/rkyv/rkyv/src/iter.rs:43:29\n"
+        )
+        self.assertEqual(
+            reducer_runner.extract_symbolized_crash_location(stdlib_panic, harness_path="/out/harness_000.rs"),
+            "/src/rkyv/rkyv/src/iter.rs:43:29",
+        )
+
+        # 4. Harness panicked at location is rejected as target crash location and reported as harness crash.
+        harness_panic = (
+            "thread 'main' panicked at /out/harness_000.rs:12:5:\n"
+            "harness assertion failed\n"
+            "stack backtrace:\n"
+            "   0: rkyv::iter::step\n"
+            "             at /src/rkyv/rkyv/src/iter.rs:43:29\n"
+            "   1: hm_rust_harness::harness::fuzz_target\n"
+            "             at /out/harness_000.rs:12:5\n"
+        )
+        self.assertEqual(
+            reducer_runner.extract_harness_crash_location(harness_panic, harness_path="/out/harness_000.rs"),
+            "/out/harness_000.rs:12:5",
+        )
+        self.assertNotEqual(
+            reducer_runner.extract_symbolized_crash_location(harness_panic, harness_path="/out/harness_000.rs"),
+            "/out/harness_000.rs:12:5",
+        )
+        # Note: backtrace contains /src/rkyv/rkyv/src/iter.rs:43:29 before harness frame,
+        # while extract_harness_crash_location catches /out/harness_000.rs:12:5 first.
+        harness_only_panic = (
+            "thread 'main' panicked at /out/harness_000.rs:12:5:\n"
+            "harness assertion failed\n"
+            "stack backtrace:\n"
+            "   0: hm_rust_harness::harness::fuzz_target\n"
+            "             at /out/harness_000.rs:12:5\n"
+        )
+        self.assertIsNone(
+            reducer_runner.extract_symbolized_crash_location(harness_only_panic, harness_path="/out/harness_000.rs")
+        )
+        self.assertEqual(
+            reducer_runner.extract_harness_crash_location(harness_only_panic, harness_path="/out/harness_000.rs"),
+            "/out/harness_000.rs:12:5",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
