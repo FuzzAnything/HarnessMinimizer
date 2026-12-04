@@ -7,6 +7,7 @@ with zero additional runtime dependencies.
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from dataclasses import dataclass, field
 import glob
 import json
@@ -547,6 +548,40 @@ def _inspect_crate_manifest(
     )
 
 
+def _extract_path_dep_dirs(
+    manifest_data: dict,
+    base_dir: Path,
+    *,
+    include_workspace_deps: bool = False,
+) -> list[Path]:
+    """Return resolved directory paths for Cargo path dependencies declared in a manifest."""
+    dep_tables: list[object] = [
+        manifest_data.get("dependencies"),
+        manifest_data.get("dev-dependencies"),
+        manifest_data.get("build-dependencies"),
+    ]
+    target_tbl = manifest_data.get("target")
+    if isinstance(target_tbl, dict):
+        for target_cfg in target_tbl.values():
+            if isinstance(target_cfg, dict):
+                dep_tables.extend([
+                    target_cfg.get("dependencies"),
+                    target_cfg.get("dev-dependencies"),
+                    target_cfg.get("build-dependencies"),
+                ])
+    if include_workspace_deps and isinstance(manifest_data.get("workspace"), dict):
+        dep_tables.append(manifest_data["workspace"].get("dependencies"))
+
+    dirs: list[Path] = []
+    for tbl in dep_tables:
+        if not isinstance(tbl, dict):
+            continue
+        for spec in tbl.values():
+            if isinstance(spec, dict) and isinstance(spec.get("path"), str) and spec["path"].strip():
+                dirs.append((base_dir / spec["path"]).resolve())
+    return dirs
+
+
 def discover_rust_crates(project_dir: str) -> list[RustCrateInfo]:
     """Discover all library crates in a Cargo package or workspace."""
     root = Path(project_dir).resolve()
@@ -556,39 +591,60 @@ def discover_rust_crates(project_dir: str) -> list[RustCrateInfo]:
         return []
     workspace = data.get("workspace")
     workspace_edition = None
+    excludes: set[Path] = set()
     if isinstance(workspace, dict):
         ws_pkg = workspace.get("package")
         if isinstance(ws_pkg, dict) and isinstance(ws_pkg.get("edition"), str):
             workspace_edition = ws_pkg["edition"]
-
-    seen: set[Path] = set()
-    crates: list[RustCrateInfo] = []
-
-    def add_manifest(path: Path) -> None:
-        resolved = path.resolve()
-        if resolved in seen or not resolved.is_file():
-            return
-        seen.add(resolved)
-        info = _inspect_crate_manifest(resolved, workspace_edition)
-        if info is not None:
-            crates.append(info)
-
-    add_manifest(root_manifest)
-    if isinstance(workspace, dict):
-        excludes: set[Path] = set()
         for pat in workspace.get("exclude", []) or []:
             if isinstance(pat, str):
                 for match in glob.glob(str(root / pat)):
                     excludes.add(Path(match).resolve())
+
+    def _is_excluded(dir_path: Path) -> bool:
+        if not dir_path.is_relative_to(root):
+            return True
+        if any(part in {"target", ".git"} for part in dir_path.relative_to(root).parts):
+            return True
+        return any(dir_path == ex or dir_path.is_relative_to(ex) for ex in excludes)
+
+    seen: set[Path] = set()
+    crates: list[RustCrateInfo] = []
+    queue: deque[Path] = deque([root_manifest.resolve()])
+
+    if isinstance(workspace, dict):
         for pat in workspace.get("members", []) or []:
             if isinstance(pat, str):
                 for match in sorted(glob.glob(str(root / pat))):
                     member = Path(match).resolve()
-                    if member in excludes or not member.is_dir():
+                    if not member.is_dir() or _is_excluded(member):
                         continue
-                    if any(part in {"target", ".git"} for part in member.parts):
-                        continue
-                    add_manifest(member / "Cargo.toml")
+                    member_manifest = (member / "Cargo.toml").resolve()
+                    if member_manifest.is_file():
+                        queue.append(member_manifest)
+
+    root_manifest_resolved = root_manifest.resolve()
+    while queue:
+        manifest_path = queue.popleft()
+        resolved = manifest_path.resolve()
+        if resolved in seen or not resolved.is_file():
+            continue
+        seen.add(resolved)
+        manifest_data = _load_toml(resolved)
+        if not manifest_data:
+            continue
+        info = _inspect_crate_manifest(resolved, workspace_edition)
+        if info is not None:
+            crates.append(info)
+        for dep_dir in _extract_path_dep_dirs(
+            manifest_data,
+            resolved.parent,
+            include_workspace_deps=(resolved == root_manifest_resolved),
+        ):
+            if dep_dir.is_dir() and not _is_excluded(dep_dir):
+                dep_manifest = (dep_dir / "Cargo.toml").resolve()
+                if dep_manifest not in seen and dep_manifest.is_file():
+                    queue.append(dep_manifest)
 
     crates.sort(key=lambda c: (0 if Path(c.package_dir) == root else 1, c.name))
     return crates

@@ -1588,6 +1588,107 @@ class TestRustApiPipelineMocked(unittest.TestCase):
             "/src/image-png/src/decoder/mod.rs:412:15",
         )
 
+    def test_discover_rust_crates_follows_workspace_and_member_path_dependencies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "wasm-tools-ws"
+            root.mkdir()
+            (root / "Cargo.toml").write_text(
+                '[workspace]\n'
+                'members = ["crates/wit-parser/fuzz"]\n'
+                'exclude = ["crates/ignored"]\n'
+                '\n'
+                '[workspace.package]\n'
+                'edition = "2021"\n'
+                '\n'
+                '[workspace.dependencies]\n'
+                'ws-only-lib = { path = "crates/ws-only-lib" }\n',
+                encoding="utf-8",
+            )
+
+            fuzz_dir = root / "crates" / "wit-parser" / "fuzz"
+            (fuzz_dir / "src").mkdir(parents=True)
+            (fuzz_dir / "Cargo.toml").write_text(
+                '[package]\n'
+                'name = "wit-parser-fuzz"\n'
+                'version = "0.1.0"\n'
+                'edition = "2021"\n'
+                '\n'
+                '[dependencies]\n'
+                'wit-parser = { path = ".." }\n',
+                encoding="utf-8",
+            )
+            (fuzz_dir / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+
+            wit_dir = root / "crates" / "wit-parser"
+            (wit_dir / "src").mkdir(parents=True, exist_ok=True)
+            (wit_dir / "Cargo.toml").write_text(
+                '[package]\n'
+                'name = "wit-parser"\n'
+                'version = "0.1.0"\n'
+                'edition.workspace = true\n'
+                '\n'
+                '[dependencies]\n'
+                'wasmparser = { path = "../wasmparser" }\n'
+                '\n'
+                '[target.\'cfg(unix)\'.dependencies]\n'
+                'target-helper = { path = "../target-helper" }\n'
+                '\n'
+                '[dev-dependencies]\n'
+                'ignored = { path = "../ignored" }\n',
+                encoding="utf-8",
+            )
+            (wit_dir / "src" / "lib.rs").write_text("pub fn parse() {}\n", encoding="utf-8")
+
+            for pkg_name in ("wasmparser", "target-helper", "ws-only-lib", "ignored"):
+                pdir = root / "crates" / pkg_name
+                (pdir / "src").mkdir(parents=True)
+                (pdir / "Cargo.toml").write_text(
+                    f'[package]\nname = "{pkg_name}"\nversion = "0.1.0"\nedition = "2021"\n',
+                    encoding="utf-8",
+                )
+                (pdir / "src" / "lib.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
+
+            crates = rust_support.discover_rust_crates(str(root))
+            self.assertEqual(
+                {c.name for c in crates},
+                {"wit-parser", "wasmparser", "target-helper", "ws-only-lib"},
+            )
+            wit_info = next(c for c in crates if c.name == "wit-parser")
+            self.assertEqual(wit_info.edition, "2021")
+
+            harness = Path(tmp) / "harness_002.rs"
+            harness.write_text("pub fn fuzz_target(_: &[u8]) { wit_parser::parse(); }\n", encoding="utf-8")
+            cfg = rust_support.parse_rust_minimizer_flags(
+                f"--rust-project-dir={root} --rust-target-dir={root / 'target'} --rust-target=x86_64-unknown-linux-gnu",
+                "",
+            )
+            scaffold = rust_support.scaffold_rust_candidate_crate(
+                str(harness), Path(tmp) / "scaffold", cfg, crates=crates,
+            )
+            manifest = tomllib.loads((scaffold / "Cargo.toml").read_text(encoding="utf-8"))
+            self.assertIn("wit-parser", manifest["dependencies"])
+            self.assertIn("wasmparser", manifest["dependencies"])
+            self.assertIn("target-helper", manifest["dependencies"])
+            self.assertIn("ws-only-lib", manifest["dependencies"])
+
+            # Circular path dependencies must terminate without infinite recursion
+            cyc = Path(tmp) / "cycle_ws"
+            cyc.mkdir()
+            (cyc / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["a"]\n', encoding="utf-8"
+            )
+            for me, other in (("a", "b"), ("b", "a")):
+                d = cyc / me
+                (d / "src").mkdir(parents=True)
+                (d / "Cargo.toml").write_text(
+                    f'[package]\nname = "{me}"\nversion = "0.1.0"\nedition = "2021"\n'
+                    f'[dependencies]\n{other} = {{ path = "../{other}" }}\n',
+                    encoding="utf-8",
+                )
+                (d / "src" / "lib.rs").write_text("pub fn f() {}\n", encoding="utf-8")
+            cyc_crates = rust_support.discover_rust_crates(str(cyc))
+            self.assertEqual({c.name for c in cyc_crates}, {"a", "b"})
+
 
 if __name__ == "__main__":
     unittest.main()
