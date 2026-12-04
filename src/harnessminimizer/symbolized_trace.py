@@ -18,7 +18,7 @@ _RUST_SOURCE_LOCATION_PATTERN = re.compile(
 LLVMFuzzerTestOneInput_PATTERN = re.compile(r"\bLLVMFuzzerTestOneInput\b")
 _RUST_HARNESS_STOP_PATTERN = re.compile(
     r"\b(?:__hm_run|__hm_macro_entry|__fuzzagent_run|__fuzzagent_macro_entry"
-    r"|std::rt::lang_start)\b|\bpoc_driver(?:_[0-9a-f]+)?::main\b(?!::\{)|::harness::"
+    r"|std::rt::lang_start)\b|\bpoc_driver(?:_[0-9a-f]+)?::main\b(?!::\{)"
 )
 MEMORY_ADDRESS_PATTERN = re.compile(r"\b0x[0-9a-fA-F]+\b")
 _RUST_SYMBOL_HASH_PATTERN = re.compile(r"::h[0-9a-f]{16}(?=(?:\s|\(|$|<))")
@@ -62,6 +62,20 @@ _ABORT_SYMBOL = re.compile(
 )
 
 
+def extract_asan_frame_function(line: str) -> str:
+    """Return the demangled function portion of an ASan/sanitizer stack frame line."""
+    frame_match = _ASAN_FRAME_FUNCTION_PATTERN.match(line)
+    if frame_match is None:
+        return ""
+    body = frame_match.group("body")
+    location = SOURCE_LOCATION_PATTERN.search(line) or _RUST_SOURCE_LOCATION_PATTERN.search(line)
+    if location is not None:
+        idx = body.find(location.group(0))
+        if idx >= 0:
+            return body[:idx].strip()
+    return re.sub(r"\s+\([^()]+\+0x[0-9a-fA-F]+\)\s*$", "", body).strip()
+
+
 def is_runtime_frame(line: str) -> bool:
     """Identify sanitizer and generic abort wrappers without discarding unknown frames."""
     if _SANITIZER_SYMBOL.search(line) or _SANITIZER_MODULE.search(line) or _ABORT_SYMBOL.search(line):
@@ -73,15 +87,10 @@ def is_runtime_frame(line: str) -> bool:
         name = path.rsplit("/", 1)[-1]
         if bool(_SANITIZER_SOURCE.search(path)) or name in _SANITIZER_SOURCE_NAMES:
             return True
-    frame_match = _ASAN_FRAME_FUNCTION_PATTERN.match(line)
-    if frame_match is not None:
+    func = extract_asan_frame_function(line)
+    if func:
         from harnessminimizer.rust_support import is_rust_stdlib_or_panic_frame
 
-        body = frame_match.group("body")
-        if location is not None:
-            func = body[: body.find(location.group(0))].strip()
-        else:
-            func = re.sub(r"\s+\([^()]+\+0x[0-9a-fA-F]+\)\s*$", "", body).strip()
         if is_rust_stdlib_or_panic_frame(func, loc_text):
             return True
     return False
@@ -135,6 +144,12 @@ def extract_stack_trace(output: str, harness_path: str | None = None) -> str | N
     frames. Renumber the retained frames so runtime depth does not affect trace
     identity. Preserve unknown frames and all library source coordinates.
     """
+    from harnessminimizer.rust_support import (
+        extract_rust_backtrace_frames,
+        is_rust_harness_module_symbol,
+        rust_symbol_owning_paths,
+    )
+
     frames = []
     in_first_trace = False
     for line in output.splitlines():
@@ -144,15 +159,21 @@ def extract_stack_trace(output: str, harness_path: str | None = None) -> str | N
                 break
             if LLVMFuzzerTestOneInput_PATTERN.search(line):
                 break
-            demangled_line = _RUST_CRATE_DISAMBIGUATOR_PATTERN.sub("", line)
-            if _RUST_HARNESS_STOP_PATTERN.search(line) or _RUST_HARNESS_STOP_PATTERN.search(demangled_line):
-                break
+            func = extract_asan_frame_function(line)
+            if func:
+                if is_rust_harness_module_symbol(func):
+                    break
+                if any(_RUST_HARNESS_STOP_PATTERN.search(path) for path in rust_symbol_owning_paths(func)):
+                    break
+            else:
+                demangled_line = _RUST_CRATE_DISAMBIGUATOR_PATTERN.sub("", line)
+                if _RUST_HARNESS_STOP_PATTERN.search(demangled_line):
+                    break
             if is_runtime_frame(line):
                 continue
             frames.append(re.sub(r"^\s*#\d+", f"    #{len(frames)}", line))
         elif in_first_trace:
             break
-    from harnessminimizer.rust_support import extract_rust_backtrace_frames
 
     if frames:
         has_source_loc = any(

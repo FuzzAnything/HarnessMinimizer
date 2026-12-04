@@ -2172,25 +2172,104 @@ _HM_TMP_DRIVER_PATH_RE = re.compile(r"(?:^|/)hm_rustc_[^/]+/(?:main|poc_driver)\
 _HM_TMP_CARGO_LIB_PATH_RE = re.compile(r"(?:^|/)hm_cargo_[^/]+/crate/src/lib\.rs(?::|\b)")
 _HM_WRAPPER_FUNC_RE = re.compile(r"\bhm_rust_harness(?:_[0-9a-f]+)?::__hm_")
 _RUST_CRATE_DISAMBIGUATOR_RE = re.compile(r"\[[0-9a-f]{8,}\](?=::)")
+_RUST_HARNESS_MODULE_OWNER_RE = re.compile(
+    r"^(?:hm_rust_harness(?:_[0-9a-f]+)?|poc_driver(?:_[0-9a-f]+)?|fuzz_harness(?:_[0-9a-f]+)?|fuzz_poc(?:_[0-9a-f]+)?)::harness::"
+)
 
 
 def _strip_rust_crate_disambiguators(func: str) -> str:
     return _RUST_CRATE_DISAMBIGUATOR_RE.sub("", func)
 
 
+def _strip_balanced_angle_brackets(text: str) -> str:
+    """Strip ``<...>`` generic arguments while preserving ``->`` arrows."""
+    out: list[str] = []
+    depth = 0
+    for idx, ch in enumerate(text):
+        if ch == "<":
+            depth += 1
+        elif ch == ">" and (idx == 0 or text[idx - 1] != "-"):
+            if depth > 0:
+                depth -= 1
+            else:
+                out.append(ch)
+        elif depth == 0:
+            out.append(ch)
+    cleaned = "".join(out)
+    while "::::" in cleaned:
+        cleaned = cleaned.replace("::::", "::")
+    return cleaned
+
+
+def rust_symbol_owning_paths(func: str) -> tuple[str, ...]:
+    """Return top-level owning symbol path(s) outside generic parameter lists."""
+    clean = _strip_rust_crate_disambiguators(func.strip())
+    if not clean:
+        return ()
+    if clean.startswith("<"):
+        depth = 0
+        close_idx: int | None = None
+        for idx, ch in enumerate(clean):
+            if ch == "<":
+                depth += 1
+            elif ch == ">" and (idx == 0 or clean[idx - 1] != "-"):
+                depth -= 1
+                if depth == 0:
+                    close_idx = idx
+                    break
+        if close_idx is not None:
+            inner = clean[1:close_idx]
+            rest = _strip_balanced_angle_brackets(clean[close_idx + 1 :])
+            depth = 0
+            as_idx: int | None = None
+            for idx, ch in enumerate(inner):
+                if ch == "<":
+                    depth += 1
+                elif ch == ">" and (idx == 0 or inner[idx - 1] != "-"):
+                    if depth > 0:
+                        depth -= 1
+                elif depth == 0 and inner.startswith(" as ", idx):
+                    as_idx = idx
+                    break
+            if as_idx is not None:
+                self_part = _strip_balanced_angle_brackets(inner[:as_idx].strip())
+                trait_part = _strip_balanced_angle_brackets(inner[as_idx + 4 :].strip())
+                parts = tuple(f"{part}{rest}" for part in (self_part, trait_part) if part)
+                return parts or ((rest,) if rest else ())
+            self_part = _strip_balanced_angle_brackets(inner.strip())
+            if self_part:
+                return (f"{self_part}{rest}",)
+            return (rest,) if rest else ()
+    stripped = _strip_balanced_angle_brackets(clean)
+    return (stripped,) if stripped else ()
+
+
+def is_rust_harness_module_symbol(func: str) -> bool:
+    """Return True only when the symbol itself belongs to a wrapper ``harness::`` module."""
+    return any(
+        _RUST_HARNESS_MODULE_OWNER_RE.match(path) is not None
+        for path in rust_symbol_owning_paths(func)
+    )
+
+
 def is_rust_stdlib_or_panic_frame(func: str, location: str) -> bool:
     """Identify Rust stdlib/panic/unwind/driver runtime frames without matching C basenames."""
     clean_func = _strip_rust_crate_disambiguators(func.strip())
-    if "::harness::" in clean_func:
+    if is_rust_harness_module_symbol(clean_func):
         return False
+    owning_paths = rust_symbol_owning_paths(clean_func)
     if (
-        _POC_DRIVER_FUNC_RE.search(clean_func)
+        any(_POC_DRIVER_FUNC_RE.search(path) for path in owning_paths)
         or _POC_DRIVER_PATH_RE.search(location)
         or _HM_TMP_DRIVER_PATH_RE.search(location)
         or _HM_TMP_CARGO_LIB_PATH_RE.search(location)
     ):
         return True
-    if any(clean_func.startswith(prefix) or f"::{prefix}" in clean_func for prefix in _RUST_RUNTIME_FRAME_PREFIXES):
+    if any(
+        path.startswith(prefix) or f"::{prefix}" in path
+        for path in owning_paths
+        for prefix in _RUST_RUNTIME_FRAME_PREFIXES
+    ):
         return True
     if any(marker in location for marker in _RUST_STDLIB_OR_DRIVER_PATH_MARKERS):
         return True
@@ -2201,7 +2280,7 @@ def is_rust_runtime_frame(func: str, location: str) -> bool:
     if is_rust_stdlib_or_panic_frame(func, location):
         return True
     clean_func = _strip_rust_crate_disambiguators(func.strip())
-    if "::harness::" in clean_func:
+    if is_rust_harness_module_symbol(clean_func):
         return False
     if clean_func in _RUST_RUNTIME_EXACT_FUNCS:
         return True
@@ -2220,9 +2299,10 @@ def _is_harness_stop_frame(
     harness_name: str | None = None,
 ) -> bool:
     clean_func = _strip_rust_crate_disambiguators(func.strip())
-    if "::harness::" in clean_func:
+    if is_rust_harness_module_symbol(clean_func):
         return True
-    if any(tok in clean_func for tok in _RUST_HARNESS_STOP_FUNCS):
+    owning_paths = rust_symbol_owning_paths(clean_func)
+    if any(tok in path for path in owning_paths for tok in _RUST_HARNESS_STOP_FUNCS):
         return True
     if harness_resolved and location and harness_resolved in location:
         return True
@@ -2233,19 +2313,23 @@ def _is_harness_stop_frame(
 
 def _is_rust_entry_boundary_frame(func: str, location: str) -> bool:
     clean_func = _strip_rust_crate_disambiguators(func.strip())
-    if "::harness::" in clean_func:
+    if is_rust_harness_module_symbol(clean_func):
         return True
-    if any(tok in clean_func for tok in _RUST_HARNESS_STOP_FUNCS) or _HM_WRAPPER_FUNC_RE.search(clean_func):
+    owning_paths = rust_symbol_owning_paths(clean_func)
+    if any(tok in path for path in owning_paths for tok in _RUST_HARNESS_STOP_FUNCS) or any(
+        _HM_WRAPPER_FUNC_RE.search(path) for path in owning_paths
+    ):
         return True
     if (
-        _POC_DRIVER_FUNC_RE.search(clean_func)
+        any(_POC_DRIVER_FUNC_RE.search(path) for path in owning_paths)
         or _POC_DRIVER_PATH_RE.search(location)
         or _HM_TMP_DRIVER_PATH_RE.search(location)
         or _HM_TMP_CARGO_LIB_PATH_RE.search(location)
     ):
         return True
     if any(
-        clean_func.startswith(prefix) or f"::{prefix}" in clean_func
+        path.startswith(prefix) or f"::{prefix}" in path
+        for path in owning_paths
         for prefix in _RUST_ENTRY_BOUNDARY_PREFIXES
     ):
         return True

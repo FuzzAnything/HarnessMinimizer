@@ -1510,6 +1510,84 @@ class TestRustApiPipelineMocked(unittest.TestCase):
             "/out/harness_000.rs:12:5",
         )
 
+    def test_generic_harness_type_args_do_not_truncate_rust_stack_traces(self):
+        self.assertFalse(
+            rust_support.is_rust_harness_module_symbol(
+                "png::decoder::Decoder<hm_rust_harness::harness::LimitedReader>::next_frame"
+            )
+        )
+        self.assertFalse(
+            rust_support.is_rust_harness_module_symbol(
+                "<png::decoder::Reader<poc_driver_ab12::harness::LimitedReader> as std::io::Read>::read"
+            )
+        )
+        self.assertFalse(
+            rust_support.is_rust_harness_module_symbol("target_crate::harness::run_parser")
+        )
+        self.assertTrue(
+            rust_support.is_rust_harness_module_symbol(
+                "<hm_rust_harness::harness::LimitedReader as std::io::Read>::read"
+            )
+        )
+        self.assertTrue(
+            rust_support.is_rust_harness_module_symbol(
+                "<hm_rust_harness::harness::fuzz_target::{{closure}} as core::ops::function::FnOnce<(&[u8],)>>::call_once"
+            )
+        )
+
+        # ASan stack trace with generic ::harness:: type parameters and a target ::harness:: module
+        asan_trace = (
+            "    #0 0x1000 in png::decoder::Decoder<hm_rust_harness::harness::LimitedReader>::next_frame /src/image-png/src/decoder/mod.rs:412:15\n"
+            "    #1 0x1001 in <png::decoder::Reader<poc_driver_ab12::harness::LimitedReader> as std::io::Read>::read /src/image-png/src/decoder/mod.rs:620:9\n"
+            "    #2 0x1002 in png::decoder::stream::StreamingDecoder::update::<hm_rust_harness::harness::MyBuf, fn(&[u8]) -> hm_rust_harness::harness::Res> /src/image-png/src/decoder/stream.rs:300:12\n"
+            "    #3 0x1003 in target_crate::harness::run_parser /src/target/src/harness.rs:55:9\n"
+            "    #4 0x1004 in <hm_rust_harness::harness::LimitedReader as std::io::Read>::read /out/harness_000.rs:25:9\n"
+            "    #5 0x1005 in png::should_not_appear /src/image-png/src/after.rs:1:1\n"
+        )
+        extracted = symbolized_trace.extract_stack_trace(asan_trace, harness_path="/out/harness_000.rs")
+        self.assertIsNotNone(extracted)
+        self.assertEqual(len(extracted.splitlines()), 4)
+        self.assertIn("Decoder<hm_rust_harness::harness::LimitedReader>::next_frame", extracted)
+        self.assertIn("Reader<poc_driver_ab12::harness::LimitedReader>", extracted)
+        self.assertIn("StreamingDecoder::update", extracted)
+        self.assertIn("target_crate::harness::run_parser", extracted)
+        self.assertNotIn("should_not_appear", extracted)
+        self.assertEqual(
+            reducer_runner.extract_symbolized_crash_location(asan_trace, harness_path="/out/harness_000.rs"),
+            "/src/image-png/src/decoder/mod.rs:412:15",
+        )
+
+        # Rust stack backtrace: with generic ::harness:: type args before real harness trait impl
+        rust_bt = (
+            "thread 'main' panicked at /src/image-png/src/decoder/mod.rs:412:15:\n"
+            "index out of bounds\n"
+            "stack backtrace:\n"
+            "   0: core::panicking::panic_bounds_check\n"
+            "             at /rustc/abc/library/core/src/panicking.rs:101:5\n"
+            "   1: png::decoder::Decoder<hm_rust_harness::harness::LimitedReader>::next_frame\n"
+            "             at /src/image-png/src/decoder/mod.rs:412:15\n"
+            "   2: <png::decoder::Reader<poc_driver_ab12::harness::LimitedReader> as std::io::Read>::read\n"
+            "             at /src/image-png/src/decoder/mod.rs:620:9\n"
+            "   3: png::decoder::stream::StreamingDecoder::update::<hm_rust_harness::harness::MyBuf, fn(&[u8]) -> hm_rust_harness::harness::Res>\n"
+            "             at /src/image-png/src/decoder/stream.rs:300:12\n"
+            "   4: target_crate::harness::run_parser\n"
+            "             at /src/target/src/harness.rs:55:9\n"
+            "   5: <hm_rust_harness::harness::LimitedReader as std::io::Read>::read\n"
+            "             at /tmp/work/wrapper.rs:25:9\n"
+            "   6: png::should_not_appear\n"
+            "             at /src/image-png/src/after.rs:1:1\n"
+        )
+        bt_frames = rust_support.extract_rust_backtrace_frames(
+            rust_bt, harness_path="/out/harness_000.rs", stop_at_harness=True,
+        )
+        self.assertEqual(len(bt_frames), 4)
+        self.assertIn("Decoder<hm_rust_harness::harness::LimitedReader>::next_frame", bt_frames[0])
+        self.assertIn("target_crate::harness::run_parser", bt_frames[3])
+        self.assertEqual(
+            reducer_runner.extract_symbolized_crash_location(rust_bt, harness_path="/out/harness_000.rs"),
+            "/src/image-png/src/decoder/mod.rs:412:15",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

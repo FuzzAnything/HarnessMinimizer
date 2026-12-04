@@ -32,7 +32,7 @@ from harnessminimizer.source_alias import (
     SOURCE_ALIASES_MARKER, SourceAliases, matches_crash_location, matches_crash_pattern,
 )
 from harnessminimizer.symbolized_trace import (
-    TRACE_SET_ENV, SymbolizedTraceReference, extract_stack_trace,
+    TRACE_SET_ENV, SymbolizedTraceReference, extract_asan_frame_function, extract_stack_trace,
     normalize_crash_signature, _frame_matches_harness_source, is_runtime_frame,
 )
 
@@ -2494,8 +2494,8 @@ def _find_frame_source_location(line: str) -> str | None:
 def _is_rust_runtime_line(line: str, location: str) -> bool:
     from harnessminimizer.rust_support import is_rust_runtime_frame
 
-    func = ""
-    if " in " in line:
+    func = extract_asan_frame_function(line)
+    if not func and " in " in line:
         func = line.split(" in ", 1)[1].split(" ", 1)[0]
     return is_rust_runtime_frame(func, location)
 
