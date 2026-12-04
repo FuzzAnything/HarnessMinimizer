@@ -251,6 +251,20 @@ class SourceAliasTests(unittest.TestCase):
         with runner.isolated_attempt_work_dir(Path(self.temp.name) / "retry"):
             self.assertEqual(runner.source_alias_tester_args(), [])
 
+    def test_matches_equivalent_rust_relative_and_absolute_coordinates(self):
+        abs_loc = "/src/rkyv/rkyv/src/foo.rs:42:9"
+        abs_pat = re.escape(abs_loc)
+        self.assertTrue(matches_crash_location(abs_pat, "rkyv/src/foo.rs:42:9"))
+        self.assertTrue(matches_crash_location(abs_pat, "./rkyv/src/foo.rs:42:9"))
+        self.assertTrue(matches_crash_location(abs_pat, "/src/rkyv/rkyv/src/foo.rs:42"))
+        self.assertTrue(matches_crash_location(re.escape("rkyv/src/foo.rs:42:9"), abs_loc))
+
+        # Column/line mismatches and distinct absolute roots without alias remain rejected.
+        self.assertFalse(matches_crash_location(abs_pat, "rkyv/src/foo.rs:42:10"))
+        self.assertFalse(matches_crash_location(abs_pat, "rkyv/src/foo.rs:43:9"))
+        with patch("harnessminimizer.source_alias.filecmp.cmp", return_value=False):
+            self.assertFalse(matches_crash_location(abs_pat, "/other/checkout/rkyv/src/foo.rs:42:9"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1356,6 +1356,67 @@ class TestRustApiPipelineMocked(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 77, proc.stdout + proc.stderr)
 
+    def test_v0_mangled_runtime_frames_tmp_drivers_and_multi_backtrace_extraction(self):
+        self.assertTrue(
+            rust_support.is_rust_stdlib_or_panic_frame(
+                "std[abcdef1234567890]::panicking::begin_panic::<&str>",
+                "/rustc/1234/library/std/src/panicking.rs:700:5",
+            )
+        )
+        self.assertTrue(
+            rust_support.is_rust_stdlib_or_panic_frame(
+                "panic_abort[abcdef1234567890]::__rust_start_panic",
+                "",
+            )
+        )
+        self.assertTrue(
+            rust_support.is_rust_runtime_frame(
+                "poc_driver[abcdef1234567890]::main::{closure#0}",
+                "/tmp/hm_rustc_xyz/poc_driver.rs:14:9",
+            )
+        )
+        self.assertTrue(
+            rust_support._is_rust_entry_boundary_frame(
+                "custom_entry",
+                "/tmp/hm_rustc_xyz/main.rs:9:1",
+            )
+        )
+        self.assertTrue(
+            rust_support._is_rust_entry_boundary_frame(
+                "hm_rust_harness_abc123::__hm_run",
+                "/tmp/hm_cargo_999/crate/src/lib.rs:7:1",
+            )
+        )
+
+        # Multiple "stack backtrace:" headers: first block is panic hook/runtime only, second has target frame.
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                Path("rkyv/src").mkdir(parents=True)
+                target_file = Path("rkyv/src/de.rs")
+                target_file.write_text("// target\n", encoding="utf-8")
+                multi_bt = (
+                    "stack backtrace:\n"
+                    "   0: poc_driver[1122334455667788]::main::{closure#0}\n"
+                    "             at /tmp/hm_rustc_111/poc_driver.rs:5:9\n"
+                    "\n"
+                    "stack backtrace:\n"
+                    "   0: std[abcdef0123456789]::panicking::begin_panic\n"
+                    "             at /rustc/hash/library/std/src/panicking.rs:10:5\n"
+                    "   1: rkyv[1122334455667788]::de::decode\n"
+                    "             at ./rkyv/src/de.rs:42:7\n"
+                    "   2: harness::__hm_run\n"
+                    "             at /tmp/harness_000.rs:12:3\n"
+                )
+                frames = rust_support.extract_rust_backtrace_frames(
+                    multi_bt, harness_path="/tmp/harness_000.rs", stop_at_harness=True,
+                )
+                self.assertEqual(len(frames), 1)
+                self.assertIn(str(target_file.resolve()) + ":42:7", frames[0])
+            finally:
+                os.chdir(old_cwd)
+
 
 if __name__ == "__main__":
     unittest.main()

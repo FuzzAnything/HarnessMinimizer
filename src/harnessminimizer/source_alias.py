@@ -3,6 +3,7 @@
 import filecmp
 import json
 from pathlib import Path
+import posixpath
 import re
 
 
@@ -99,11 +100,59 @@ def matches_crash_pattern(
     )
 
 
+_RUST_COORD_RE = re.compile(r"^(?P<path>.+\.rs):(?P<line>\d+)(?::(?P<col>\d+))?$")
+
+
+def _parse_literal_rs_coord(text: str) -> tuple[str, int, int | None] | None:
+    match = _RUST_COORD_RE.fullmatch(text.strip())
+    if not match:
+        return None
+    col = match.group("col")
+    return match.group("path"), int(match.group("line")), (int(col) if col is not None else None)
+
+
+def _parse_pattern_rs_coord(pattern: str) -> tuple[str, int, int | None] | None:
+    unescaped = re.sub(r"\\(.)", r"\1", pattern)
+    if re.escape(unescaped) != pattern:
+        return None
+    return _parse_literal_rs_coord(unescaped)
+
+
+def _matches_equivalent_rust_location(pattern: str, location: str) -> bool:
+    orig = _parse_pattern_rs_coord(pattern)
+    cand = _parse_literal_rs_coord(location)
+    if orig is None or cand is None:
+        return False
+    orig_path, orig_line, orig_col = orig
+    cand_path, cand_line, cand_col = cand
+    if orig_line != cand_line:
+        return False
+    if orig_col is not None and cand_col is not None and orig_col != cand_col:
+        return False
+    norm_orig = posixpath.normpath(orig_path.replace("\\", "/"))
+    norm_cand = posixpath.normpath(cand_path.replace("\\", "/"))
+    if norm_orig.startswith("/") and norm_cand.startswith("/"):
+        return norm_orig == norm_cand
+    rel_orig = norm_orig.lstrip("/")
+    rel_cand = norm_cand.lstrip("/")
+    if not rel_orig or not rel_cand:
+        return False
+    return (
+        rel_orig == rel_cand
+        or rel_orig.endswith("/" + rel_cand)
+        or rel_cand.endswith("/" + rel_orig)
+    )
+
+
 def matches_crash_location(
     pattern: str, location: str, aliases: SourceAliases | None = None,
 ) -> bool:
+    if re.fullmatch(pattern, location) is not None:
+        return True
+    if _matches_equivalent_rust_location(pattern, location):
+        return True
     if aliases is None:
         aliases = SourceAliases(allow_verification=True)
-    return re.fullmatch(pattern, location) is not None or _matches_verified_alias(
+    return _matches_verified_alias(
         pattern, location, fullmatch=True, aliases=aliases,
     )

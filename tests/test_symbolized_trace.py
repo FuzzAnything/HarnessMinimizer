@@ -377,3 +377,76 @@ def test_ubsan_exception_is_forwarded_to_final_validation_with_in_memory_traces(
     assert '--require-reference-traces' in command
     assert '--allow-ubsan-pattern-mismatch' in command
     assert '--stack-trace-file' not in command
+
+
+def test_collector_differentiates_missing_vs_changed_crash_location_and_records_json(collection_state, tmp_path):
+    import json
+    from pathlib import Path
+
+    runner.set_reference_crash_patterns(symbolize_0=r"panicked at", symbolize_1=r"panicked at")
+    expected_loc = "/src/rkyv/rkyv/src/access.rs:42:9"
+    runner.set_symbolized_reference_crash_location_pattern(re.escape(expected_loc))
+    initial = (
+        f"thread 'main' panicked at {expected_loc}:\nboom\n"
+        "stack backtrace:\n"
+        f"   0: rkyv::check\n             at {expected_loc}\n"
+    )
+    missing_loc_out = "thread 'main' panicked at <unknown>:0:0:\nboom\nstack backtrace:\n   0: rust_begin_unwind\n"
+    changed_loc_out = (
+        "thread 'main' panicked at /src/rkyv/rkyv/src/other.rs:99:1:\nboom\n"
+        "stack backtrace:\n"
+        "   0: rkyv::other\n             at /src/rkyv/rkyv/src/other.rs:99:1\n"
+    )
+
+    with patch.object(runner, "run_command", return_value=subprocess.CompletedProcess([], 0, "", "")), patch.object(
+        runner, "_capture_crash_reference_with_evidence",
+        return_value=subprocess.CompletedProcess([], 77, "", missing_loc_out),
+    ):
+        with pytest.raises(ValueError) as missing_exc:
+            runner._collect_symbolized_reference_traces(
+                "/tmp/harness_000.rs", "seed", compile_flags=None, link_flags=None, initial_output=initial,
+            )
+    assert "run 1/3" in str(missing_exc.value)
+    assert "failed to extract symbolized crash location" in str(missing_exc.value)
+    assert f"expected_pattern={re.escape(expected_loc)!r}" in str(missing_exc.value)
+
+    stability = json.loads(Path(runner.get_stack_depth_stability_file()).read_text())["modes"]["symbolize_1"]
+    assert stability["observed_location"] is None
+    assert stability["expected_location_pattern"] == re.escape(expected_loc)
+    assert Path(stability["failure_log"]).is_file()
+
+    with patch.object(runner, "run_command", return_value=subprocess.CompletedProcess([], 0, "", "")), patch.object(
+        runner, "_capture_crash_reference_with_evidence",
+        return_value=subprocess.CompletedProcess([], 77, "", changed_loc_out),
+    ):
+        with pytest.raises(ValueError) as changed_exc:
+            runner._collect_symbolized_reference_traces(
+                "/tmp/harness_000.rs", "seed", compile_flags=None, link_flags=None, initial_output=initial,
+            )
+    assert "run 1/3" in str(changed_exc.value)
+    assert "does not match expected pattern" in str(changed_exc.value)
+    assert "/src/rkyv/rkyv/src/other.rs:99:1" in str(changed_exc.value)
+
+
+def test_extract_stack_trace_falls_back_when_asan_frames_unsymbolized_and_normalizes_v0():
+    from harnessminimizer.symbolized_trace import extract_stack_trace, normalize_crash_signature
+
+    unsymbolized_asan_plus_bt = (
+        "thread 'main' panicked at /src/rkyv/src/lib.rs:10:5:\nboom\n"
+        "stack backtrace:\n"
+        "   0: std[abcdef1234567890]::panicking::begin_panic::<&str>\n"
+        "   1: rkyv[1122334455667788]::parse::<u64>\n"
+        "             at /src/rkyv/src/lib.rs:10:5\n"
+        "   2: poc_driver[99aabbccddeeff00]::main::{closure#0}\n"
+        "             at /tmp/hm_rustc_abcd12/poc_driver.rs:20:3\n"
+        "==100==ERROR: AddressSanitizer: ABRT on unknown address\n"
+        "    #0 0x7fff00001000 in raise (/lib/x86_64-linux-gnu/libc.so.6+0x45)\n"
+        "    #1 0x555500002000  (/tmp/poc.out+0x2000)\n"
+    )
+    trace = extract_stack_trace(unsymbolized_asan_plus_bt, harness_path="/tmp/harness_000.rs")
+    assert trace is not None
+    assert "rkyv[1122334455667788]::parse::<u64> /src/rkyv/src/lib.rs:10:5" in trace
+    assert "poc_driver" not in trace
+    norm_regex = normalize_crash_signature(trace, escape=True)
+    different_hash_trace = trace.replace("1122334455667788", "fedcba9876543210").strip()
+    assert re.fullmatch(norm_regex, different_hash_trace)

@@ -2525,6 +2525,14 @@ def extract_symbolized_crash_location(
     from harnessminimizer.rust_support import extract_rust_panic_location, is_rust_runtime_frame
 
     panic_loc = extract_rust_panic_location(output)
+    if panic_loc:
+        loc_path, sep, loc_rest = panic_loc.partition(":")
+        if loc_path and not os.path.isabs(loc_path) and os.path.isfile(loc_path):
+            panic_loc = (
+                f"{os.path.abspath(loc_path)}{sep}{loc_rest}"
+                if sep
+                else os.path.abspath(loc_path)
+            )
     if (
         panic_loc
         and not _frame_matches_harness_source(panic_loc, harness_path)
@@ -3254,29 +3262,55 @@ def _collect_symbolized_reference_traces(
     samples_completed = 0
     started_ns = time.perf_counter_ns()
     current_output = initial_output
-    failed_run = None
+    failed_run: int | None = None
+    failed_reason: str | None = None
+    expected_location_pattern: str | None = None
+    observed_location: str | None = None
+    failure_log_path: str | None = None
     aliases = SourceAliases.from_json(REFERENCE_SOURCE_ALIASES or "[]")
 
-    def record(output: str) -> None:
+    def record(output: str, sample_label: str) -> None:
+        nonlocal expected_location_pattern, observed_location
         pattern = get_reference_crash_pattern_symbolize_1()
         location_pattern = get_symbolized_reference_crash_location_pattern()
+        expected_location_pattern = location_pattern
         if not pattern or not matches_crash_pattern(pattern, output, aliases):
-            raise ValueError("Crash pattern changed during symbolized trace collection")
+            observed_pat = _extract_crash_signature_from_output(output)
+            raise ValueError(
+                f"Crash pattern changed during symbolized trace collection ({sample_label}): "
+                f"expected={pattern!r}, observed={observed_pat!r}."
+            )
         harness_location = extract_harness_crash_location(output, harness_path)
         if harness_location:
             raise HarnessCrashDetected(harness_location)
         location = extract_symbolized_crash_location(output, harness_path)
-        if not location_pattern or not location or not matches_crash_location(location_pattern, location, aliases):
-            raise ValueError("Missing or changed crash location during symbolized trace collection")
+        observed_location = location
+        if not location_pattern:
+            raise ValueError(
+                f"Missing or changed crash location during symbolized trace collection ({sample_label}): "
+                f"no reference crash location pattern was recorded (observed={location!r})."
+            )
+        if not location:
+            raise ValueError(
+                f"Missing or changed crash location during symbolized trace collection ({sample_label}): "
+                f"failed to extract symbolized crash location (expected_pattern={location_pattern!r})."
+            )
+        if not matches_crash_location(location_pattern, location, aliases):
+            raise ValueError(
+                f"Missing or changed crash location during symbolized trace collection ({sample_label}): "
+                f"observed location {location!r} does not match expected pattern {location_pattern!r}."
+            )
         trace = extract_stack_trace(output, harness_path)
         if not trace:
-            raise ValueError("Missing symbolized reference trace after evidence retries")
+            raise ValueError(
+                f"Missing symbolized reference trace after evidence retries ({sample_label})"
+            )
         patterns[normalize_crash_signature(trace, escape=True)] = None
 
     try:
         if not harness_path:
             raise ValueError("A harness path is required to collect symbolized reference traces")
-        record(initial_output)
+        record(initial_output, "initial")
         probe_dir = Path(get_work_dir()) / "stack_depth_stability_probes"
         probe_dir.mkdir(parents=True, exist_ok=True)
         stability_runs = (
@@ -3302,21 +3336,27 @@ def _collect_symbolized_reference_traces(
                 current_output = proc.stdout + "\n" + proc.stderr
                 if not _is_reference_crash_exit(proc.returncode, current_output, harness_path):
                     raise ValueError(f"Symbolized trace collection did not reproduce the crash (exit={proc.returncode})")
-                record(current_output)
+                record(current_output, f"run {run_index}/{stability_runs}")
                 samples_completed += 1
             finally:
                 output_bin.unlink(missing_ok=True)
         failed_run = None
-    except Exception:
+    except Exception as exc:
+        failed_reason = str(exc)
         diagnostic = Path(get_work_dir()) / "symbolized_trace_reference.failure.log"
         diagnostic.write_text(current_output, encoding="utf-8")
-        print(f"[!] Symbolized trace collection failed; diagnostic: {diagnostic}")
+        failure_log_path = str(diagnostic)
+        print(f"[!] Symbolized trace collection failed ({failed_run or 'initial'}): {exc}; diagnostic: {diagnostic}")
         raise
     finally:
         _update_reference_stability_record(True, {
             "oracle": "trace-set", "samples_completed": samples_completed,
             "distinct_traces": len(patterns), "stable": len(patterns) == 1,
             "wall_ns": time.perf_counter_ns() - started_ns, "failed_run": failed_run,
+            "failed_reason": failed_reason,
+            "expected_location_pattern": expected_location_pattern,
+            "observed_location": observed_location,
+            "failure_log": failure_log_path,
         })
     reference = SymbolizedTraceReference(tuple(patterns), samples_completed)
     print(f"[+] Collected {samples_completed} symbolized samples plus the initial reference; "

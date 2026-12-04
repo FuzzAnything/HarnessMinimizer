@@ -12,6 +12,9 @@ from harnessminimizer.source_alias import SourceAliases, _matches_verified_alias
 TRACE_SET_ENV = "HARNESSMINIMIZER_SYMBOLIZED_TRACE_SET"
 STACK_FRAME_COUNT_PATTERN = re.compile(r"^\s*#\d+\s+0x[0-9a-fA-F]+\b")
 SOURCE_LOCATION_PATTERN = re.compile(r"(/[^:\s\)]+):(\d+)(?::(\d+))?")
+_RUST_SOURCE_LOCATION_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9_./-])((?:\.\.?/)*[A-Za-z0-9_./-]+\.rs):(\d+)(?::(\d+))?"
+)
 LLVMFuzzerTestOneInput_PATTERN = re.compile(r"\bLLVMFuzzerTestOneInput\b")
 _RUST_HARNESS_STOP_PATTERN = re.compile(
     r"\b(?:__hm_run|__hm_macro_entry|__fuzzagent_run|__fuzzagent_macro_entry"
@@ -19,10 +22,12 @@ _RUST_HARNESS_STOP_PATTERN = re.compile(
 )
 MEMORY_ADDRESS_PATTERN = re.compile(r"\b0x[0-9a-fA-F]+\b")
 _RUST_SYMBOL_HASH_PATTERN = re.compile(r"::h[0-9a-f]{16}(?=(?:\s|\(|$|<))")
+_RUST_CRATE_DISAMBIGUATOR_PATTERN = re.compile(r"\[[0-9a-f]{8,}\](?=::)")
 _SIGNATURE_PART_PATTERN = re.compile(
     rf"(?:(?<!\S)[^:\s()/]+)?{SOURCE_LOCATION_PATTERN.pattern}|"
     r"(?<=\()[^()\r\n]+(?=\+0x[0-9a-fA-F]+\))|"
     rf"(?P<rust_hash>{_RUST_SYMBOL_HASH_PATTERN.pattern})|"
+    rf"(?P<rust_disamb>{_RUST_CRATE_DISAMBIGUATOR_PATTERN.pattern})|"
     rf"(?P<address>{MEMORY_ADDRESS_PATTERN.pattern})"
 )
 _ASAN_FRAME_FUNCTION_PATTERN = re.compile(
@@ -61,7 +66,7 @@ def is_runtime_frame(line: str) -> bool:
     """Identify sanitizer and generic abort wrappers without discarding unknown frames."""
     if _SANITIZER_SYMBOL.search(line) or _SANITIZER_MODULE.search(line) or _ABORT_SYMBOL.search(line):
         return True
-    location = SOURCE_LOCATION_PATTERN.search(line)
+    location = SOURCE_LOCATION_PATTERN.search(line) or _RUST_SOURCE_LOCATION_PATTERN.search(line)
     loc_text = location.group(0) if location is not None else ""
     if location is not None:
         path = location.group(1)
@@ -97,6 +102,10 @@ def normalize_crash_signature(signature: str, escape: bool = False) -> str:
             parts.append(literal(signature[end:match.start()]))
             parts.append(r"::h[0-9a-f]{16}")
             end = match.end()
+        elif match.lastgroup == "rust_disamb":
+            parts.append(literal(signature[end:match.start()]))
+            parts.append(r"\[[0-9a-f]{8,}\]")
+            end = match.end()
     parts.append(literal(signature[end:]))
     return "".join(parts)
 
@@ -107,7 +116,7 @@ def _frame_matches_harness_source(frame_line: str, harness_path: str | None) -> 
     harness_resolved = str(Path(harness_path).resolve())
     if harness_resolved in frame_line:
         return True
-    match = SOURCE_LOCATION_PATTERN.search(frame_line)
+    match = SOURCE_LOCATION_PATTERN.search(frame_line) or _RUST_SOURCE_LOCATION_PATTERN.search(frame_line)
     if not match:
         return Path(harness_path).name in frame_line
     frame_source = match.group(1)
@@ -135,16 +144,28 @@ def extract_stack_trace(output: str, harness_path: str | None = None) -> str | N
                 break
             if LLVMFuzzerTestOneInput_PATTERN.search(line):
                 break
-            if _RUST_HARNESS_STOP_PATTERN.search(line):
+            demangled_line = _RUST_CRATE_DISAMBIGUATOR_PATTERN.sub("", line)
+            if _RUST_HARNESS_STOP_PATTERN.search(line) or _RUST_HARNESS_STOP_PATTERN.search(demangled_line):
                 break
             if is_runtime_frame(line):
                 continue
             frames.append(re.sub(r"^\s*#\d+", f"    #{len(frames)}", line))
         elif in_first_trace:
             break
-    if frames:
-        return "\n".join(frames)
     from harnessminimizer.rust_support import extract_rust_backtrace_frames
+
+    if frames:
+        has_source_loc = any(
+            SOURCE_LOCATION_PATTERN.search(frame) or _RUST_SOURCE_LOCATION_PATTERN.search(frame)
+            for frame in frames
+        )
+        if not has_source_loc:
+            rust_frames = extract_rust_backtrace_frames(
+                output, harness_path=harness_path, stop_at_harness=True
+            )
+            if rust_frames:
+                return "\n".join(rust_frames)
+        return "\n".join(frames)
     rust_frames = extract_rust_backtrace_frames(
         output, harness_path=harness_path, stop_at_harness=True
     )

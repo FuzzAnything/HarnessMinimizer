@@ -1289,6 +1289,8 @@ def _rust_build_env(
         "-C", "overflow-checks=on",
         "-C", f"panic={panic_mode}",
     ]
+    if config.use_asan:
+        rustflags.extend(["-C", "force-frame-pointers=yes"])
     if config.use_asan and config.sanitizer:
         rustflags.extend(["-Z", f"sanitizer={config.sanitizer}"])
     rustflags.extend(config.rustc_flags)
@@ -1582,7 +1584,7 @@ def compile_rust_candidate(
                 include_path = str(ref)
             else:
                 include_path = str(candidate_path)
-            entry_rs = tmp / "main.rs"
+            entry_rs = tmp / "poc_driver.rs"
             replace_regular_file(
                 entry_rs,
                 _rust_driver_main_source(entry_style, include_path=include_path).encode("utf-8"),
@@ -1604,6 +1606,8 @@ def compile_rust_candidate(
                 "-C", "overflow-checks=on",
                 "-C", f"panic={'abort' if plan.get('use_asan') else 'unwind'}",
             ])
+            if plan.get("use_asan"):
+                cmd.extend(["-C", "force-frame-pointers=yes"])
             seen_dep_dirs: set[str] = set()
             for raw_dir in [
                 plan.get("deps_dir"),
@@ -2073,10 +2077,16 @@ _RUST_RUNTIME_FRAME_PREFIXES = (
     "std::rt::",
     "std::process::abort",
     "panic_unwind::",
+    "panic_abort::",
     "__rustc::",
+    "__rust_abort",
+    "__rust_panic_cleanup",
     "rust_begin_unwind",
     "rust_panic",
     "__rust_start_panic",
+    "alloc::alloc::handle_alloc_error",
+    "alloc::raw_vec::handle_error",
+    "__rust_alloc_error_handler",
     "poc_driver::main",
     "core::ops::function::FnOnce::call_once",
     "std::panic::catch_unwind",
@@ -2100,9 +2110,13 @@ _RUST_RUNTIME_PATH_MARKERS = (
     "/library/std/",
     "/library/core/",
     "/library/alloc/",
+    "/library/panic_abort/",
+    "/library/panic_unwind/",
     "library/std/",
     "library/core/",
     "library/alloc/",
+    "library/panic_abort/",
+    "library/panic_unwind/",
     "poc_driver.rs",
     "/rust_ref_crate/src/lib.rs",
     "libc.so",
@@ -2140,9 +2154,13 @@ _RUST_STDLIB_OR_DRIVER_PATH_MARKERS = (
     "/library/std/",
     "/library/core/",
     "/library/alloc/",
+    "/library/panic_abort/",
+    "/library/panic_unwind/",
     "library/std/",
     "library/core/",
     "library/alloc/",
+    "library/panic_abort/",
+    "library/panic_unwind/",
     "poc_driver.rs",
     "/rust_ref_crate/src/lib.rs",
 )
@@ -2150,15 +2168,27 @@ _RUST_STDLIB_OR_DRIVER_PATH_MARKERS = (
 
 _POC_DRIVER_FUNC_RE = re.compile(r"(?:^|::)poc_driver(?:_[0-9a-f]+)?::main(?:\b|::)")
 _POC_DRIVER_PATH_RE = re.compile(r"(?:^|/)src/bin/poc_driver(?:_[0-9a-f]+)?\.rs(?::|\b)")
+_HM_TMP_DRIVER_PATH_RE = re.compile(r"(?:^|/)hm_rustc_[^/]+/(?:main|poc_driver)\.rs(?::|\b)")
+_HM_TMP_CARGO_LIB_PATH_RE = re.compile(r"(?:^|/)hm_cargo_[^/]+/crate/src/lib\.rs(?::|\b)")
 _HM_WRAPPER_FUNC_RE = re.compile(r"\bhm_rust_harness(?:_[0-9a-f]+)?::__hm_")
+_RUST_CRATE_DISAMBIGUATOR_RE = re.compile(r"\[[0-9a-f]{8,}\](?=::)")
+
+
+def _strip_rust_crate_disambiguators(func: str) -> str:
+    return _RUST_CRATE_DISAMBIGUATOR_RE.sub("", func)
 
 
 def is_rust_stdlib_or_panic_frame(func: str, location: str) -> bool:
     """Identify Rust stdlib/panic/unwind/driver runtime frames without matching C basenames."""
-    clean_func = func.strip()
+    clean_func = _strip_rust_crate_disambiguators(func.strip())
     if "::harness::" in clean_func:
         return False
-    if _POC_DRIVER_FUNC_RE.search(clean_func) or _POC_DRIVER_PATH_RE.search(location):
+    if (
+        _POC_DRIVER_FUNC_RE.search(clean_func)
+        or _POC_DRIVER_PATH_RE.search(location)
+        or _HM_TMP_DRIVER_PATH_RE.search(location)
+        or _HM_TMP_CARGO_LIB_PATH_RE.search(location)
+    ):
         return True
     if any(clean_func.startswith(prefix) or f"::{prefix}" in clean_func for prefix in _RUST_RUNTIME_FRAME_PREFIXES):
         return True
@@ -2170,7 +2200,7 @@ def is_rust_stdlib_or_panic_frame(func: str, location: str) -> bool:
 def is_rust_runtime_frame(func: str, location: str) -> bool:
     if is_rust_stdlib_or_panic_frame(func, location):
         return True
-    clean_func = func.strip()
+    clean_func = _strip_rust_crate_disambiguators(func.strip())
     if "::harness::" in clean_func:
         return False
     if clean_func in _RUST_RUNTIME_EXACT_FUNCS:
@@ -2189,7 +2219,7 @@ def _is_harness_stop_frame(
     harness_resolved: str | None = None,
     harness_name: str | None = None,
 ) -> bool:
-    clean_func = func.strip()
+    clean_func = _strip_rust_crate_disambiguators(func.strip())
     if "::harness::" in clean_func:
         return True
     if any(tok in clean_func for tok in _RUST_HARNESS_STOP_FUNCS):
@@ -2202,12 +2232,17 @@ def _is_harness_stop_frame(
 
 
 def _is_rust_entry_boundary_frame(func: str, location: str) -> bool:
-    clean_func = func.strip()
+    clean_func = _strip_rust_crate_disambiguators(func.strip())
     if "::harness::" in clean_func:
         return True
     if any(tok in clean_func for tok in _RUST_HARNESS_STOP_FUNCS) or _HM_WRAPPER_FUNC_RE.search(clean_func):
         return True
-    if _POC_DRIVER_FUNC_RE.search(clean_func) or _POC_DRIVER_PATH_RE.search(location):
+    if (
+        _POC_DRIVER_FUNC_RE.search(clean_func)
+        or _POC_DRIVER_PATH_RE.search(location)
+        or _HM_TMP_DRIVER_PATH_RE.search(location)
+        or _HM_TMP_CARGO_LIB_PATH_RE.search(location)
+    ):
         return True
     if any(
         clean_func.startswith(prefix) or f"::{prefix}" in clean_func
@@ -2298,66 +2333,71 @@ def extract_rust_backtrace_frames(
 ) -> list[str]:
     """Parse Rust ``stack backtrace:`` into canonical ``#N 0x... in func loc`` lines."""
     lines = output.splitlines()
-    start_idx = None
-    for idx, line in enumerate(lines):
-        if line.strip().lower() == "stack backtrace:":
-            start_idx = idx + 1
-            break
-    if start_idx is None:
+    start_indices = [
+        idx + 1 for idx, line in enumerate(lines)
+        if line.strip().lower() == "stack backtrace:"
+    ]
+    if not start_indices:
         return []
 
     harness_name = Path(harness_path).name if harness_path else None
     harness_resolved = str(Path(harness_path).resolve()) if harness_path else None
 
-    frames: list[str] = []
-    i = start_idx
-    seen_non_runtime = False
-    while i < len(lines):
-        line = lines[i]
-        if not line.strip():
-            if frames or seen_non_runtime:
-                break
-            i += 1
-            continue
-        match = RUST_BACKTRACE_FRAME_PATTERN.match(line)
-        if not match:
-            if frames or seen_non_runtime:
-                break
-            i += 1
-            continue
-        addr = match.group("addr") or "0x0"
-        func = match.group("func").strip()
-        loc = ""
-        if i + 1 < len(lines):
-            at_match = RUST_BACKTRACE_AT_PATTERN.match(lines[i + 1])
-            if at_match:
-                loc = f"{at_match.group('path')}:{at_match.group('line')}"
-                if at_match.group("col"):
-                    loc += f":{at_match.group('col')}"
+    for start_idx in start_indices:
+        frames: list[str] = []
+        i = start_idx
+        seen_non_runtime = False
+        while i < len(lines):
+            line = lines[i]
+            if not line.strip():
+                if frames or seen_non_runtime:
+                    break
                 i += 1
-        i += 1
-
-        if stop_at_harness and _is_harness_stop_frame(
-            func, loc, harness_resolved=harness_resolved, harness_name=harness_name
-        ):
-            break
-
-        if not seen_non_runtime:
-            if is_rust_runtime_frame(func, loc):
                 continue
-        else:
-            if stop_at_harness and _is_rust_entry_boundary_frame(func, loc):
+            match = RUST_BACKTRACE_FRAME_PATTERN.match(line)
+            if not match:
+                if frames or seen_non_runtime:
+                    break
+                i += 1
+                continue
+            addr = match.group("addr") or "0x0"
+            func = match.group("func").strip()
+            loc = ""
+            if i + 1 < len(lines):
+                at_match = RUST_BACKTRACE_AT_PATTERN.match(lines[i + 1])
+                if at_match:
+                    raw_path = at_match.group("path")
+                    if not os.path.isabs(raw_path) and os.path.isfile(raw_path):
+                        raw_path = os.path.abspath(raw_path)
+                    loc = f"{raw_path}:{at_match.group('line')}"
+                    if at_match.group("col"):
+                        loc += f":{at_match.group('col')}"
+                    i += 1
+            i += 1
+
+            if stop_at_harness and _is_harness_stop_frame(
+                func, loc, harness_resolved=harness_resolved, harness_name=harness_name
+            ):
                 break
-            if is_rust_runtime_frame(func, loc):
-                continue
-        seen_non_runtime = True
 
-        frame_idx = len(frames)
-        if loc:
-            frames.append(f"    #{frame_idx} {addr} in {func} {loc}")
-        else:
-            frames.append(f"    #{frame_idx} {addr} in {func}")
-    return frames
+            if not seen_non_runtime:
+                if is_rust_runtime_frame(func, loc):
+                    continue
+            else:
+                if stop_at_harness and _is_rust_entry_boundary_frame(func, loc):
+                    break
+                if is_rust_runtime_frame(func, loc):
+                    continue
+            seen_non_runtime = True
+
+            frame_idx = len(frames)
+            if loc:
+                frames.append(f"    #{frame_idx} {addr} in {func} {loc}")
+            else:
+                frames.append(f"    #{frame_idx} {addr} in {func}")
+        if frames:
+            return frames
+    return []
 
 
 def _cli() -> int:
