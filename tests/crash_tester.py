@@ -50,6 +50,7 @@ from harnessminimizer.reducer_runner import (
     LLVMFuzzerTestOneInput_PATTERN,
     _frame_matches_harness_source,
     count_first_stack_trace_frames,
+    elf_defines_global_symbol,
     extract_first_dynamic_library_crash_site,
     extract_first_sanitizer_stack_trace,
     extract_symbolized_crash_location,
@@ -662,6 +663,13 @@ def compile_amortized_plugin(
         print(f"Compilation failed: {compile_cmd} {err_msg}", file=sys.stderr)
         return -1, object_path
 
+    required_symbol = getattr(args, "require_entry_symbol", None)
+    if required_symbol and not elf_defines_global_symbol(object_path, required_symbol):
+        err_msg = f"Missing required entry symbol: {required_symbol}"
+        _remember_compile_failure(args, err_msg=err_msg, compile_cmd=compile_cmd)
+        print(f"Compilation failed: {err_msg}", file=sys.stderr)
+        return -1, object_path
+
     if link_amortized_plugin(args, object_path, output_path, link_flags) != 0:
         return -1, object_path
     args._amortized_plugin_fallback_linked = bool(link_flags)
@@ -1062,6 +1070,7 @@ def _evaluate_candidate_crash(
             run_log, args.dynamic_crash_site_library, args.dynamic_crash_site_offset,
         )
         if result is EvidenceResult.MISMATCH:
+            print(f"Execution log:\n{run_log}")
             return result, None
         if result is EvidenceResult.MISSING_EVIDENCE:
             missing = "dynamic crash-site evidence (symbolize=0)"
@@ -1070,12 +1079,17 @@ def _evaluate_candidate_crash(
     if not location_pattern and args.crash_location_file and os.path.exists(args.crash_location_file):
         location_pattern = Path(args.crash_location_file).read_text(encoding="utf-8").strip()
     if relaxed_ubsan and not location_pattern:
+        print(
+            "[-] Relaxed UBSan validation rejected: missing symbolized crash-location pattern.\n"
+            f"Execution log:\n{run_log}"
+        )
         return EvidenceResult.MISMATCH, None
     if location_pattern:
         result = _classify_crash_location_pattern(
             run_log, location_pattern, args.source, aliases=aliases,
         )
         if result is EvidenceResult.MISMATCH:
+            print(f"Execution log:\n{run_log}")
             return result, None
         if result is EvidenceResult.MISSING_EVIDENCE:
             missing = f"symbolized crash-location evidence (symbolize={int(use_symbolize)})"
@@ -1087,7 +1101,7 @@ def _evaluate_candidate_crash(
     if use_symbolize and trace_reference is not None:
         result, variant = trace_reference.evaluate(run_log, args.source, aliases)
         if result is EvidenceResult.MISMATCH:
-            print("[-] Unrecorded symbolized reference trace; rejecting candidate.")
+            print(f"[-] Unrecorded symbolized reference trace; rejecting candidate.\nExecution log:\n{run_log}")
             return result, None
         if result is EvidenceResult.MISSING_EVIDENCE:
             missing = "symbolized reference-trace evidence"
@@ -1107,7 +1121,8 @@ def _evaluate_candidate_crash(
                 print(
                     "[-] Stack depth did not match. "
                     f"Expected {args.stack_depth}, got {candidate_stack_depth}. "
-                    "No dynamic crash-site anchor is available in non-symbolized mode."
+                    "No dynamic crash-site anchor is available in non-symbolized mode.\n"
+                    f"Execution log:\n{run_log}"
                 )
                 return EvidenceResult.MISMATCH, None
         else:
@@ -1116,12 +1131,24 @@ def _evaluate_candidate_crash(
     if relaxed_ubsan and trace_reference is None:
         path = Path(args.stack_trace_file) if args.stack_trace_file else None
         if path is None or not path.is_file():
+            print(
+                "[-] Relaxed UBSan validation rejected: stored stack trace file is missing.\n"
+                f"Execution log:\n{run_log}"
+            )
             return EvidenceResult.MISMATCH, None
         stored = path.read_text(encoding="utf-8").strip()
         if not stored:
+            print(
+                "[-] Relaxed UBSan validation rejected: stored stack trace file is empty.\n"
+                f"Execution log:\n{run_log}"
+            )
             return EvidenceResult.MISMATCH, None
         result, _ = SymbolizedTraceReference((stored,), 1).evaluate(run_log, args.source, aliases)
         if result is EvidenceResult.MISMATCH:
+            print(
+                "[-] Relaxed UBSan validation rejected: symbolized stack trace did not match stored reference.\n"
+                f"Execution log:\n{run_log}"
+            )
             return result, None
         if result is EvidenceResult.MISSING_EVIDENCE:
             missing = "symbolized reference-trace evidence"
@@ -1179,6 +1206,7 @@ def main() -> int:
     parser.add_argument("--dynamic-crash-site-offset", type=str, default=None, help="Expected target shared-library offset in the first stack trace")
     parser.add_argument("--last-interesting-file", type=str, default=None, help="Stable snapshot path for the latest candidate that returns 77")
     parser.add_argument("--amortized-runner-socket", type=str, default=None, help="Unix socket for persistent amortized-link execution")
+    parser.add_argument("--require-entry-symbol", type=str, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--exec-timeout-ms", type=int, default=None, help="Execution-only timeout in milliseconds")
     parser.add_argument("--print-exec-time-ms", action="store_true", help="Print the measured execution time marker")
     parser.add_argument("--debug-log", type=str, default=None, help=argparse.SUPPRESS)

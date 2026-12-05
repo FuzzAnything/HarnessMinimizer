@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import shlex
+import struct
 import subprocess
 import sys
 import tempfile
@@ -94,6 +95,7 @@ FDP_REPLAY_RUNTIME_SOURCE_NAME = "fdp_replay_runtime.cpp"
 HARNESS_RUNNER_BINARY_NAME = "harness_runner"
 AMORTIZED_FALLBACK_STATE_SUFFIX = ".fallback-state"
 AMORTIZED_REFERENCE_FAILURE_LOG_NAME = "amortized_reference.failure.log"
+LIBFUZZER_OOM_PATTERN = re.compile(r"ERROR:\s*libFuzzer:\s*out-of-memory\b")
 CRASH_PATTERN_SYMBOLIZE_0: str | None = None
 CRASH_PATTERN_SYMBOLIZE_1: str | None = None
 LAST_REFERENCE_EXIT_CODE: int | None = None
@@ -188,6 +190,80 @@ class AmortizedRunner:
     static_libraries: tuple[str, ...]
     plugin_link_flags: tuple[str, ...]
     required_plugin_link_flags: tuple[str, ...] = ()
+    require_entry_symbol: str | None = None
+
+
+def elf_defines_global_symbol(object_path: str | Path, symbol: str) -> bool:
+    """Return True if an ELF object defines a global or weak symbol."""
+    if not symbol:
+        return False
+    try:
+        data = Path(object_path).read_bytes()
+    except OSError:
+        return False
+    if len(data) < 52 or data[:4] != b"\x7fELF":
+        return False
+    ei_class = data[4]
+    endian = "<" if data[5] == 1 else ">" if data[5] == 2 else None
+    if endian is None:
+        return False
+    if ei_class == 2:
+        if len(data) < 64:
+            return False
+        e_shoff, = struct.unpack_from(endian + "Q", data, 40)
+        e_shentsize, e_shnum = struct.unpack_from(endian + "HH", data, 58)
+        shdr_fmt = endian + "IIQQQQIIQQ"
+        sym_fmt = endian + "IBBHQQ"
+        min_shentsize, default_syment = 64, 24
+    elif ei_class == 1:
+        e_shoff, = struct.unpack_from(endian + "I", data, 32)
+        e_shentsize, e_shnum = struct.unpack_from(endian + "HH", data, 46)
+        shdr_fmt = endian + "IIIIIIIIII"
+        sym_fmt = endian + "IIIBBH"
+        min_shentsize, default_syment = 40, 16
+    else:
+        return False
+    if e_shentsize < min_shentsize or e_shoff == 0 or e_shoff > len(data):
+        return False
+    if e_shnum == 0:
+        if e_shoff + min_shentsize > len(data):
+            return False
+        e_shnum = struct.unpack_from(shdr_fmt, data, e_shoff)[5]
+    if e_shnum <= 0 or e_shoff + e_shnum * e_shentsize > len(data):
+        return False
+
+    target = symbol.encode("utf-8")
+    sections = [
+        struct.unpack_from(shdr_fmt, data, e_shoff + idx * e_shentsize)
+        for idx in range(e_shnum)
+    ]
+    for shdr in sections:
+        if shdr[1] != 2:  # SHT_SYMTAB
+            continue
+        sym_off, sym_size, sh_link, sym_entsize = shdr[4], shdr[5], shdr[6], shdr[9]
+        if sh_link >= len(sections):
+            continue
+        str_off, str_size = sections[sh_link][4], sections[sh_link][5]
+        entsize = sym_entsize or default_syment
+        if (
+            entsize < default_syment
+            or sym_off + sym_size > len(data)
+            or str_off + str_size > len(data)
+        ):
+            continue
+        for pos in range(sym_off, sym_off + sym_size - entsize + 1, entsize):
+            if ei_class == 2:
+                st_name, st_info, _st_other, st_shndx, _, _ = struct.unpack_from(sym_fmt, data, pos)
+            else:
+                st_name, _, _, st_info, _st_other, st_shndx = struct.unpack_from(sym_fmt, data, pos)
+            if st_shndx == 0 or (st_info >> 4) not in (1, 2) or st_name >= str_size:
+                continue
+            str_start = str_off + st_name
+            nul = data.find(b"\x00", str_start, str_off + str_size)
+            sym_bytes = data[str_start : (str_off + str_size if nul < 0 else nul)]
+            if sym_bytes == target:
+                return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -1735,6 +1811,11 @@ def start_amortized_runner(
         )
     _print_amortized_link_classification(link_inputs)
     root_object = compile_static_archive_root_object(static_root_config) if static_root_config else None
+    require_entry_symbol = (
+        "LLVMFuzzerTestOneInput"
+        if root_object is not None and elf_defines_global_symbol(root_object, "LLVMFuzzerTestOneInput")
+        else None
+    )
     required_plugin_link_flags = prepare_callback_library(link_inputs, root_object) if root_object else ()
     if required_plugin_link_flags:
         shared_libraries = ()
@@ -1809,6 +1890,7 @@ def start_amortized_runner(
             static_libraries=link_inputs.static_libraries,
             plugin_link_flags=() if required_plugin_link_flags else link_inputs.plugin_link_flags,
             required_plugin_link_flags=required_plugin_link_flags,
+            require_entry_symbol=require_entry_symbol,
         )
     finally:
         terminate_process_group(process)
@@ -1834,6 +1916,7 @@ def run_amortized_reference_candidate(
     require_crash_pattern: bool = True,
     auto_var_init_pattern: bool = False,
     required_plugin_link_flags: tuple[str, ...] = (),
+    require_entry_symbol: str | None = None,
 ) -> str:
     cmd = [
         get_crash_tester_path(),
@@ -1854,6 +1937,8 @@ def run_amortized_reference_candidate(
         cmd.append(
             f"--amortized-plugin-fallback-link-flags={' '.join(plugin_link_flags)}"
         )
+    if require_entry_symbol:
+        cmd.append(f"--require-entry-symbol={require_entry_symbol}")
     if symbolize:
         cmd.append("--symbolize")
         cmd.extend(symbolized_crash_location_tester_args())
@@ -3150,12 +3235,26 @@ def _run_harness_for_crash_reference(
     env["UBSAN_OPTIONS"] = f"exitcode=77:halt_on_error=1:print_stacktrace=1:symbolize={symbolized}"
     env["ASAN_OPTIONS"] = sanitizer_asan_options(symbolize=symbolize)
     env["RUST_BACKTRACE"] = "full"
-    return run_command(
+    proc = run_command(
         cmd,
         env=env,
         error_prefix="Failed to execute harness for crash pattern extraction",
         ignore_errors=True,
     )
+    output = proc.stdout + "\n" + proc.stderr
+    if not _is_reference_crash_exit(proc.returncode, output) and LIBFUZZER_OOM_PATTERN.search(output):
+        retry_cmd = [output_bin, "-rss_limit_mb=0", *([crash_input] if crash_input else [])]
+        retry_proc = run_command(
+            retry_cmd,
+            env=env,
+            error_prefix="Failed to execute harness for crash pattern extraction",
+            ignore_errors=True,
+        )
+        retry_output = retry_proc.stdout + "\n" + retry_proc.stderr
+        if _is_reference_crash_exit(retry_proc.returncode, retry_output) and "-rss_limit_mb=0" not in POC_RUNTIME_ARGS:
+            POC_RUNTIME_ARGS.append("-rss_limit_mb=0")
+        return retry_proc
+    return proc
 
 
 def _update_stack_depth_stability_record(
@@ -3913,6 +4012,7 @@ def check_reducer_crash_pattern(
     ]
     cmd.extend(stack_depth_tester_args(symbolized=False))
     cmd.extend(dynamic_crash_site_tester_args())
+    cmd.extend(retry_oom_tester_args(True))
     cmd.extend(pch_tester_args(pch_artifacts, compilation_mode))
     cmd.extend(source_alias_tester_args())
     append_exec_timeout_tester_args(cmd)
@@ -4015,25 +4115,51 @@ def dump_fdp_trace(
     env["ASAN_OPTIONS"] = sanitizer_asan_options(symbolize=symbolize)
     env["UBSAN_OPTIONS"] = f"exitcode=77:halt_on_error=1:print_stacktrace=1:symbolize={int(symbolize)}"
 
-    exec_cmd = [harness_bin, crash_input] if crash_input else [harness_bin]
     diagnostic = Path(get_work_dir()) / "fdp_dump.log"
-    try:
-        proc = run_command(exec_cmd, "Failed to execute tagged harness in dump mode", env=env, ignore_errors=True)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        details = [f"FDP recording failed: {exc}\n"]
-        if isinstance(exc, subprocess.TimeoutExpired):
-            for stream in (exc.stdout, exc.stderr):
-                if stream:
-                    details.append(stream.decode("utf-8", "replace") if isinstance(stream, bytes) else stream)
-        diagnostic.write_text("\n".join(details), encoding="utf-8")
-        raise RuntimeError(f"FDP recording failed: {exc}. Diagnostic: {diagnostic}") from exc
-    output = proc.stdout + "\n" + proc.stderr
-    diagnostic.write_text(f"exit={proc.returncode}\n{output}", encoding="utf-8")
+
+    def _execute_dump(exec_cmd: list[str]) -> tuple[subprocess.CompletedProcess[str], str, bool]:
+        try:
+            proc = run_command(
+                exec_cmd, "Failed to execute tagged harness in dump mode",
+                env=env, ignore_errors=True,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            details = [f"FDP recording failed: {exc}\n"]
+            if isinstance(exc, subprocess.TimeoutExpired):
+                for stream in (exc.stdout, exc.stderr):
+                    if stream:
+                        details.append(stream.decode("utf-8", "replace") if isinstance(stream, bytes) else stream)
+            diagnostic.write_text("\n".join(details), encoding="utf-8")
+            raise RuntimeError(f"FDP recording failed: {exc}. Diagnostic: {diagnostic}") from exc
+        output = proc.stdout + "\n" + proc.stderr
+        diagnostic.write_text(f"exit={proc.returncode}\n{output}", encoding="utf-8")
+        has_trace = any(
+            Path(path).is_file() and Path(path).stat().st_size > 0
+            for path in (fdp_trace_file, fdp_wide_trace_file)
+        )
+        return proc, output, has_trace
+
+    proc, output, has_trace = _execute_dump([harness_bin, crash_input] if crash_input else [harness_bin])
+    if (
+        not has_trace
+        and proc.returncode != 77
+        and "HARNESSMINIMIZER_FDP_TRACE_ERROR:" not in output
+        and proc.returncode != 86
+        and LIBFUZZER_OOM_PATTERN.search(output)
+    ):
+        for trace_file in (fdp_trace_file, fdp_wide_trace_file):
+            try:
+                os.remove(trace_file)
+            except FileNotFoundError:
+                pass
+        retry_cmd = [harness_bin, "-rss_limit_mb=0", *([crash_input] if crash_input else [])]
+        proc, output, has_trace = _execute_dump(retry_cmd)
+        if proc.returncode == 77 and "-rss_limit_mb=0" not in POC_RUNTIME_ARGS:
+            POC_RUNTIME_ARGS.append("-rss_limit_mb=0")
+
     if "HARNESSMINIMIZER_FDP_TRACE_ERROR:" in output or proc.returncode == 86:
         raise RuntimeError(f"FDP trace recording failed. Diagnostic: {diagnostic}\n{output}")
 
-    has_trace = any(Path(path).is_file() and Path(path).stat().st_size > 0
-                    for path in (fdp_trace_file, fdp_wide_trace_file))
     if has_trace:
         if not os.path.exists(fdp_trace_file):
             Path(fdp_trace_file).touch()
@@ -4239,196 +4365,203 @@ def run_treereducer(
     set_current_exec_timeout_ms(exec_timeout_ms)
     print(f"[+] Using fixed execution timeout: {exec_timeout_ms} ms")
 
-    if compilation_mode == PHASE3_PCH and auto_var_init_pattern:
-        pch_artifacts = prepare_phase3_pch_harness(
-            harness_path,
-            compile_flags,
-            use_replay=fdp_trace_file is not None,
-            amortize_link=amortize_link,
-            auto_var_init_pattern=True,
-        )
-        reducer_source = pch_artifacts.body_source
-
-    reduced_harness = os.path.join(get_work_dir(), f"reduced_harness{language.suffix}")
-    cmd = [
-        get_crash_tester_path(),
-        "@@" + language.suffix,
-        crash_pattern,
-        "--crash-input", crash_input or "",
-        f"--compile-flags={compile_flags or ''}",
-        f"--link-flags={link_flags or ''}",
-    ]
-    append_exec_timeout_tester_args(cmd, exec_timeout_ms)
-    if fdp_trace_file:
-        cmd.extend(["--fdp-trace", fdp_trace_file])
-    if snapshot or reduction_timeout_seconds is not None:
-        cmd.extend(["--last-interesting-file", get_last_interesting_file(language)])
-    if language == C:
-        cmd.append("--source-language=c")
-    elif language == RUST:
-        cmd.append("--source-language=rust")
-    cmd.extend(pch_tester_args(pch_artifacts, compilation_mode))
-    cmd.extend(auto_var_init_tester_args(auto_var_init_pattern))
-    cmd.extend(debug_tester_args("reduction_candidate"))
-    profile_events_path: str | None = None
-    if profile:
-        profile_events_path = initialize_candidate_profile_events_file()
-        cmd.extend(["--profile-file", profile_events_path])
-    if symbolize:
-        cmd.append("--symbolize")
-        if SYMBOLIZED_TRACE_REQUIRED:
-            cmd.extend(reference_trace_tester_args())
-        elif not amortize_link:
-            cmd.extend(required_stack_depth_tester_args(symbolized=True))
-        cmd.extend(required_symbolized_crash_location_tester_args())
-        cmd.extend(ubsan_pattern_variation_tester_args())
-    else:
-        cmd.extend(dynamic_crash_site_tester_args())
-
-    runner_context = (
-        start_amortized_runner(
-            link_flags,
-            crash_input,
-            fdp_trace_file,
-            symbolize=symbolize,
-            static_root_config=StaticArchiveRootConfig(
-                source=reducer_source,
-                compile_flags=compile_flags,
-                pch_path=pch_artifacts.pch_file if pch_artifacts is not None else None,
-                use_replay=fdp_trace_file is not None,
-            ),
-            exec_timeout_ms=exec_timeout_ms,
-            reference_executable=reference_executable,
-        )
-        if amortize_link
-        else nullcontext(None)
-    )
-    with runner_context as amortized_runner:
-        if amortized_runner is not None:
-            plugin_link_flags = getattr(amortized_runner, "plugin_link_flags", ())
-            required_plugin_link_flags = getattr(amortized_runner, "required_plugin_link_flags", ())
-            reference_output = run_amortized_reference_candidate(
+    try:
+        if compilation_mode == PHASE3_PCH and auto_var_init_pattern:
+            pch_artifacts = prepare_phase3_pch_harness(
                 harness_path,
-                fdp_trace_file,
-                crash_pattern,
                 compile_flags,
+                use_replay=fdp_trace_file is not None,
+                amortize_link=amortize_link,
+                auto_var_init_pattern=True,
+            )
+            reducer_source = pch_artifacts.body_source
+
+        reduced_harness = os.path.join(get_work_dir(), f"reduced_harness{language.suffix}")
+        cmd = [
+            get_crash_tester_path(),
+            "@@" + language.suffix,
+            crash_pattern,
+            "--crash-input", crash_input or "",
+            f"--compile-flags={compile_flags or ''}",
+            f"--link-flags={link_flags or ''}",
+        ]
+        append_exec_timeout_tester_args(cmd, exec_timeout_ms)
+        if fdp_trace_file:
+            cmd.extend(["--fdp-trace", fdp_trace_file])
+        if snapshot or reduction_timeout_seconds is not None:
+            cmd.extend(["--last-interesting-file", get_last_interesting_file(language)])
+        if language == C:
+            cmd.append("--source-language=c")
+        elif language == RUST:
+            cmd.append("--source-language=rust")
+        cmd.extend(pch_tester_args(pch_artifacts, compilation_mode))
+        cmd.extend(auto_var_init_tester_args(auto_var_init_pattern))
+        cmd.extend(debug_tester_args("reduction_candidate"))
+        profile_events_path: str | None = None
+        if profile:
+            profile_events_path = initialize_candidate_profile_events_file()
+            cmd.extend(["--profile-file", profile_events_path])
+        if symbolize:
+            cmd.append("--symbolize")
+            if SYMBOLIZED_TRACE_REQUIRED:
+                cmd.extend(reference_trace_tester_args())
+            elif not amortize_link:
+                cmd.extend(required_stack_depth_tester_args(symbolized=True))
+            cmd.extend(required_symbolized_crash_location_tester_args())
+            cmd.extend(ubsan_pattern_variation_tester_args())
+        else:
+            cmd.extend(dynamic_crash_site_tester_args())
+
+        runner_context = (
+            start_amortized_runner(
                 link_flags,
                 crash_input,
-                compilation_mode,
-                amortized_runner.socket_path,
-                pch_artifacts,
-                plugin_link_flags,
-                required_plugin_link_flags=required_plugin_link_flags,
+                fdp_trace_file,
                 symbolize=symbolize,
-                auto_var_init_pattern=auto_var_init_pattern,
+                static_root_config=StaticArchiveRootConfig(
+                    source=reducer_source,
+                    compile_flags=compile_flags,
+                    pch_path=pch_artifacts.pch_file if pch_artifacts is not None else None,
+                    use_replay=fdp_trace_file is not None,
+                ),
+                exec_timeout_ms=exec_timeout_ms,
+                reference_executable=reference_executable,
             )
-            if not (symbolize and SYMBOLIZED_TRACE_REQUIRED):
-                reference_depth = count_first_stack_trace_frames(reference_output)
-                if reference_depth:
-                    cmd.extend(["--stack-depth", str(reference_depth)])
-                    strict_depth = (
-                        get_symbolized_reference_stack_depth_strict()
-                        if symbolize
-                        else get_normal_reference_stack_depth_strict()
-                    )
-                    if strict_depth:
-                        cmd.append("--strict-stack-depth")
-                elif symbolize:
-                    raise RuntimeError(
-                        "Could not extract a symbolized amortized-link reference stack depth."
-                    )
-            cmd.extend(
-                ["--amortized-runner-socket", amortized_runner.socket_path]
-            )
-            if required_plugin_link_flags:
-                cmd.append("--amortized-plugin-required-link-flags=" + shlex.join(required_plugin_link_flags))
-            if plugin_link_flags:
-                cmd.append(
-                    "--amortized-plugin-fallback-link-flags="
-                    + " ".join(plugin_link_flags)
-                )
-        else:
-            if not symbolize:
-                cmd.extend(stack_depth_tester_args(symbolized=False))
-
-        # The original plugin check above is the only writer. Freeze its
-        # approved pairs into the command inherited by every candidate.
-        cmd.extend(source_alias_tester_args())
-        invocation = prepare_reducer_invocation(
-            source=reducer_source, output=reduced_harness,
-            checker_command=cmd, stable=stable, jobs=jobs,
-            tool=tool,
+            if amortize_link
+            else nullcontext(None)
         )
-        trace_env = reference_trace_environment() if symbolize and SYMBOLIZED_TRACE_REQUIRED else None
-        if trace_env is not None:
-            invocation.env = trace_env
-        print(f"[+] Running reduction engine: {tool}")
-        reduction_started_ns = time.perf_counter_ns()
-        try:
-            if reduction_timeout_seconds is None:
-                Path(get_last_interesting_file(language)).unlink(missing_ok=True)
-                proc = invocation.run(run_supervised)
+        with runner_context as amortized_runner:
+            if amortized_runner is not None:
+                plugin_link_flags = getattr(amortized_runner, "plugin_link_flags", ())
+                required_plugin_link_flags = getattr(amortized_runner, "required_plugin_link_flags", ())
+                entry_symbol = getattr(amortized_runner, "require_entry_symbol", None)
+                reference_output = run_amortized_reference_candidate(
+                    harness_path,
+                    fdp_trace_file,
+                    crash_pattern,
+                    compile_flags,
+                    link_flags,
+                    crash_input,
+                    compilation_mode,
+                    amortized_runner.socket_path,
+                    pch_artifacts,
+                    plugin_link_flags,
+                    required_plugin_link_flags=required_plugin_link_flags,
+                    symbolize=symbolize,
+                    auto_var_init_pattern=auto_var_init_pattern,
+                    require_entry_symbol=entry_symbol,
+                )
+                if not (symbolize and SYMBOLIZED_TRACE_REQUIRED):
+                    reference_depth = count_first_stack_trace_frames(reference_output)
+                    if reference_depth:
+                        cmd.extend(["--stack-depth", str(reference_depth)])
+                        strict_depth = (
+                            get_symbolized_reference_stack_depth_strict()
+                            if symbolize
+                            else get_normal_reference_stack_depth_strict()
+                        )
+                        if strict_depth:
+                            cmd.append("--strict-stack-depth")
+                    elif symbolize:
+                        raise RuntimeError(
+                            "Could not extract a symbolized amortized-link reference stack depth."
+                        )
+                cmd.extend(
+                    ["--amortized-runner-socket", amortized_runner.socket_path]
+                )
+                if required_plugin_link_flags:
+                    cmd.append("--amortized-plugin-required-link-flags=" + shlex.join(required_plugin_link_flags))
+                if plugin_link_flags:
+                    cmd.append(
+                        "--amortized-plugin-fallback-link-flags="
+                        + " ".join(plugin_link_flags)
+                    )
+                if entry_symbol:
+                    cmd.append(f"--require-entry-symbol={entry_symbol}")
             else:
-                from harnessminimizer.reduction_budget import run_bounded_reduction
+                if not symbolize:
+                    cmd.extend(stack_depth_tester_args(symbolized=False))
 
-                proc = run_bounded_reduction(
-                    invocation.command, str(invocation.result),
-                    reduction_timeout_seconds, get_last_interesting_file(language),
-                    invocation=invocation,
-                )
-        except (OSError, subprocess.SubprocessError) as exc:
-            # Preserve spent work in the profile even when a supervised reducer
-            # invocation times out or cannot complete normally.
-            proc = subprocess.CompletedProcess(
-                invocation.command, 124 if isinstance(exc, subprocess.TimeoutExpired) else 1,
-                "", str(exc),
+            # The original plugin check above is the only writer. Freeze its
+            # approved pairs into the command inherited by every candidate.
+            cmd.extend(source_alias_tester_args())
+            invocation = prepare_reducer_invocation(
+                source=reducer_source, output=reduced_harness,
+                checker_command=cmd, stable=stable, jobs=jobs,
+                tool=tool,
             )
-        reduction_wall_ns = time.perf_counter_ns() - reduction_started_ns
-    if profile and profile_events_path is not None:
-        profile_summary = write_profile_summary(
-            profile_events_path,
-            get_reduction_profile_json_file(),
-            get_reduction_profile_text_file(),
-            wall_ns=reduction_wall_ns,
-            jobs=jobs,
-            returncode=proc.returncode,
-            configuration={
-                "tool": tool,
-                "engine": invocation.metadata,
-                "jobs": jobs,
-                "compilation_mode": compilation_mode,
-                "amortize_link": amortize_link,
-                "symbolize": symbolize,
-                "stable": stable,
-                "auto_var_init_pattern": auto_var_init_pattern,
-                "source": str(Path(reducer_source).resolve()),
-                "source_bytes": Path(reducer_source).stat().st_size,
-            },
-        )
-        reducer_summary = profile_summary["reducer"]
-        assert isinstance(reducer_summary, dict)
-        print(
-            "[+] Tree-reduction profile: "
-            f"{reducer_summary['profiled_checks']} checks in "
-            f"{float(reducer_summary['wall_seconds']):.3f}s "
-            f"({float(reducer_summary['checks_per_second']):.3f} checks/s)"
-        )
-        print(f"[+] Profile report: {get_reduction_profile_text_file()}")
-    if proc.returncode != 0 or not nonempty_regular_file(invocation.result):
-        checkpoint = Path(get_last_interesting_file(language))
-        recovered = (
-            (reduction_timeout_seconds is not None or snapshot)
-            and nonempty_regular_file(checkpoint)
-            and not candidate_files_match(str(checkpoint), reducer_source)
-            and copy_regular_file(checkpoint, invocation.result, skip_empty=True, create_parent=True)
-        )
-        if not recovered:
-            raise RuntimeError(f"Failed to run {tool} reducer (exit={proc.returncode}):\n{proc.stdout} {proc.stderr}")
-        print(f"[!] {tool} exited with status {proc.returncode}; finalizing its saved accepted candidate. "
-              "Final crash validation is still required.")
-    invocation.publish_result()
-    if not os.path.exists(reduced_harness):
-        raise RuntimeError("Reduced harness file was not created as expected.")
+            trace_env = reference_trace_environment() if symbolize and SYMBOLIZED_TRACE_REQUIRED else None
+            if trace_env is not None:
+                invocation.env = trace_env
+            print(f"[+] Running reduction engine: {tool}")
+            reduction_started_ns = time.perf_counter_ns()
+            try:
+                if reduction_timeout_seconds is None:
+                    Path(get_last_interesting_file(language)).unlink(missing_ok=True)
+                    proc = invocation.run(run_supervised)
+                else:
+                    from harnessminimizer.reduction_budget import run_bounded_reduction
+
+                    proc = run_bounded_reduction(
+                        invocation.command, str(invocation.result),
+                        reduction_timeout_seconds, get_last_interesting_file(language),
+                        invocation=invocation,
+                    )
+            except (OSError, subprocess.SubprocessError) as exc:
+                # Preserve spent work in the profile even when a supervised reducer
+                # invocation times out or cannot complete normally.
+                proc = subprocess.CompletedProcess(
+                    invocation.command, 124 if isinstance(exc, subprocess.TimeoutExpired) else 1,
+                    "", str(exc),
+                )
+            reduction_wall_ns = time.perf_counter_ns() - reduction_started_ns
+        if profile and profile_events_path is not None:
+            profile_summary = write_profile_summary(
+                profile_events_path,
+                get_reduction_profile_json_file(),
+                get_reduction_profile_text_file(),
+                wall_ns=reduction_wall_ns,
+                jobs=jobs,
+                returncode=proc.returncode,
+                configuration={
+                    "tool": tool,
+                    "engine": invocation.metadata,
+                    "jobs": jobs,
+                    "compilation_mode": compilation_mode,
+                    "amortize_link": amortize_link,
+                    "symbolize": symbolize,
+                    "stable": stable,
+                    "auto_var_init_pattern": auto_var_init_pattern,
+                    "source": str(Path(reducer_source).resolve()),
+                    "source_bytes": Path(reducer_source).stat().st_size,
+                },
+            )
+            reducer_summary = profile_summary["reducer"]
+            assert isinstance(reducer_summary, dict)
+            print(
+                "[+] Tree-reduction profile: "
+                f"{reducer_summary['profiled_checks']} checks in "
+                f"{float(reducer_summary['wall_seconds']):.3f}s "
+                f"({float(reducer_summary['checks_per_second']):.3f} checks/s)"
+            )
+            print(f"[+] Profile report: {get_reduction_profile_text_file()}")
+        if proc.returncode != 0 or not nonempty_regular_file(invocation.result):
+            checkpoint = Path(get_last_interesting_file(language))
+            recovered = (
+                (reduction_timeout_seconds is not None or snapshot)
+                and nonempty_regular_file(checkpoint)
+                and not candidate_files_match(str(checkpoint), reducer_source)
+                and copy_regular_file(checkpoint, invocation.result, skip_empty=True, create_parent=True)
+            )
+            if not recovered:
+                raise RuntimeError(f"Failed to run {tool} reducer (exit={proc.returncode}):\n{proc.stdout} {proc.stderr}")
+            print(f"[!] {tool} exited with status {proc.returncode}; finalizing its saved accepted candidate. "
+                  "Final crash validation is still required.")
+        invocation.publish_result()
+        if not os.path.exists(reduced_harness):
+            raise RuntimeError("Reduced harness file was not created as expected.")
+    finally:
+        set_current_exec_timeout_ms(DEFAULT_EXEC_TIMEOUT_MS)
 
     restore_transition_log_path = os.path.join(
         get_work_dir(),
@@ -4893,6 +5026,7 @@ def check_reducer_symbolized_reduction_oracle(
         compile_flags,
         link_flags,
         compilation_mode=compilation_mode,
+        retry_oom_without_rss_limit=True,
     ):
         raise ValueError(
             "Symbolized reduction crash-location oracle did not match the original crash behavior."
@@ -4920,6 +5054,7 @@ def check_reducer_symbolized_crash_pattern(
         link_flags,
         compilation_mode=compilation_mode,
         require_crash_pattern=crash_pattern is not None,
+        retry_oom_without_rss_limit=True,
     ):
         raise ValueError(
             "Symbolized crash behavior did not match the original crash behavior."

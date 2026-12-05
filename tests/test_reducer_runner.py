@@ -1,8 +1,11 @@
 import unittest
+import importlib.util
+import io
 import json
+import subprocess
 import tempfile
 import os
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -43,6 +46,8 @@ class TestReducerRunner(unittest.TestCase):
         reducer_runner.set_symbolized_reference_crash_location_pattern(None)
         reducer_runner.set_reference_source_aliases(None)
         reducer_runner.set_last_reference_exit_code(None)
+        reducer_runner.reset_poc_runtime_args()
+        reducer_runner.set_current_exec_timeout_ms(reducer_runner.DEFAULT_EXEC_TIMEOUT_MS)
         reducer_runner.configure_debug_logging(False)
 
     @patch("harnessminimizer.reducer_runner.run_supervised")
@@ -629,6 +634,258 @@ class TestReducerRunner(unittest.TestCase):
             self.assertIn("exit_code=1", text)
             self.assertIn("plugin stdout", text)
             self.assertIn("plugin stderr", text)
+
+    @staticmethod
+    def _load_crash_tester_module():
+        path = Path(__file__).resolve().with_name("crash_tester.py")
+        spec = importlib.util.spec_from_file_location("test_crash_tester_mod", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    @patch("harnessminimizer.reducer_runner.calibrate_exec_timeout_ms", return_value=2500)
+    @patch("harnessminimizer.reducer_runner.os.path.exists")
+    @patch("harnessminimizer.reducer_runner.run_supervised")
+    def test_run_treereducer_restores_default_exec_timeout_on_success_and_error(
+        self,
+        mock_run,
+        mock_exists,
+        _mock_calibrate,
+    ):
+        mock_exists.return_value = True
+        mock_run.return_value = _Proc(returncode=0, stdout="", stderr="")
+        reducer_runner.set_normal_reference_stack_depth(2)
+        reducer_runner.run_treereducer(
+            symbolize=False,
+            harness_path="/tmp/in.cpp",
+            fdp_trace_file=None,
+            crash_pattern="AddressSanitizer",
+            compile_flags=None,
+            link_flags=None,
+            crash_input=None,
+        )
+        cmd = mock_run.call_args.args[0]
+        self.assertIn("--exec-timeout-ms=2500", cmd)
+        self.assertEqual(
+            reducer_runner.get_current_exec_timeout_ms(),
+            reducer_runner.DEFAULT_EXEC_TIMEOUT_MS,
+        )
+
+        mock_run.return_value = _Proc(returncode=1, stdout="", stderr="failed")
+        with self.assertRaises(RuntimeError):
+            reducer_runner.run_treereducer(
+                symbolize=False,
+                harness_path="/tmp/in.cpp",
+                fdp_trace_file=None,
+                crash_pattern="AddressSanitizer",
+                compile_flags=None,
+                link_flags=None,
+                crash_input=None,
+            )
+        self.assertEqual(
+            reducer_runner.get_current_exec_timeout_ms(),
+            reducer_runner.DEFAULT_EXEC_TIMEOUT_MS,
+        )
+
+    def test_elf_defines_global_symbol_and_crash_tester_requires_entry_symbol(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            good_cpp = root / "good.cpp"
+            missing_cpp = root / "missing.cpp"
+            static_cpp = root / "static_entry.cpp"
+            mangled_cpp = root / "mangled.cpp"
+            good_obj = root / "good.o"
+            missing_obj = root / "missing.o"
+            static_obj = root / "static.o"
+            mangled_obj = root / "mangled.o"
+
+            good_cpp.write_text(
+                '#include <stddef.h>\n#include <stdint.h>\n'
+                'extern "C" int LLVMFuzzerTestOneInput(const uint8_t *, size_t) { return 0; }\n',
+                encoding="utf-8",
+            )
+            missing_cpp.write_text('int helper() { return 1; }\n', encoding="utf-8")
+            static_cpp.write_text(
+                '#include <stddef.h>\n#include <stdint.h>\n'
+                'static int LLVMFuzzerTestOneInput(const uint8_t *, size_t) { return 0; }\n'
+                'int use_it() { return LLVMFuzzerTestOneInput(nullptr, 0); }\n',
+                encoding="utf-8",
+            )
+            mangled_cpp.write_text(
+                '#include <stddef.h>\n#include <stdint.h>\n'
+                'int LLVMFuzzerTestOneInput(const uint8_t *, size_t) { return 0; }\n',
+                encoding="utf-8",
+            )
+
+            for src, obj in (
+                (good_cpp, good_obj),
+                (missing_cpp, missing_obj),
+                (static_cpp, static_obj),
+                (mangled_cpp, mangled_obj),
+            ):
+                proc = subprocess.run(
+                    ["clang++", "-c", str(src), "-o", str(obj)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            self.assertTrue(reducer_runner.elf_defines_global_symbol(good_obj, "LLVMFuzzerTestOneInput"))
+            self.assertFalse(reducer_runner.elf_defines_global_symbol(missing_obj, "LLVMFuzzerTestOneInput"))
+            self.assertFalse(reducer_runner.elf_defines_global_symbol(static_obj, "LLVMFuzzerTestOneInput"))
+            self.assertFalse(reducer_runner.elf_defines_global_symbol(mangled_obj, "LLVMFuzzerTestOneInput"))
+            self.assertFalse(reducer_runner.elf_defines_global_symbol(root / "nonexistent.o", "LLVMFuzzerTestOneInput"))
+            bad_file = root / "not_elf.o"
+            bad_file.write_bytes(b"NOTELF")
+            self.assertFalse(reducer_runner.elf_defines_global_symbol(bad_file, "LLVMFuzzerTestOneInput"))
+
+            crash_tester = self._load_crash_tester_module()
+            args = SimpleNamespace(
+                source=str(missing_cpp),
+                pch=False,
+                pch_path=None,
+                fdp_trace=None,
+                amortized_runner_socket="/tmp/fake-runner.sock",
+                compile_flags="",
+                auto_var_init_pattern=False,
+                require_entry_symbol="LLVMFuzzerTestOneInput",
+                source_language="c++",
+                profile_file=None,
+            )
+            with patch.object(crash_tester, "link_amortized_plugin") as mock_link:
+                rc, obj_path = crash_tester.compile_amortized_plugin(
+                    args, str(root / "out.so"),
+                )
+            try:
+                self.assertEqual(rc, -1)
+                self.assertEqual(args._last_compile_error, "Missing required entry symbol: LLVMFuzzerTestOneInput")
+                mock_link.assert_not_called()
+            finally:
+                if obj_path and os.path.exists(obj_path):
+                    os.remove(obj_path)
+
+    def test_crash_tester_logs_explicit_reasons_for_relaxed_ubsan_and_mismatch_paths(self):
+        crash_tester = self._load_crash_tester_module()
+        run_log = (
+            "/src/target.c:10:5: runtime error: signed integer overflow\n"
+            "    #0 0x1234 in target_fn /src/target.c:10:5\n"
+            "    #1 0x5678 in LLVMFuzzerTestOneInput /src/harness.cpp:4:3\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            trace_file = tmp / "stack_trace.pattern"
+
+            def _run_eval(**overrides):
+                base = dict(
+                    symbolize=True,
+                    skip_crash_pattern=False,
+                    crash_pattern=r"runtime error: shift exponent",
+                    allow_ubsan_pattern_mismatch=True,
+                    dynamic_crash_site_library=None,
+                    dynamic_crash_site_offset=None,
+                    crash_location_pattern=r"/src/target\.c:10:5",
+                    crash_location_file=None,
+                    stack_depth=None,
+                    strict_stack_depth=False,
+                    stack_trace_file=str(trace_file),
+                    source="/src/harness.cpp",
+                    debug_log=None,
+                    link_flags=None,
+                    source_language="c++",
+                    _source_aliases=SourceAliases([]),
+                    _reference_traces=None,
+                )
+                base.update(overrides)
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    res, _ = crash_tester._evaluate_candidate_crash(SimpleNamespace(**base), 77, run_log)
+                return res, buf.getvalue()
+
+            res, out = _run_eval(crash_location_pattern=None)
+            self.assertEqual(res, crash_tester.EvidenceResult.MISMATCH)
+            self.assertIn("missing symbolized crash-location pattern", out)
+            self.assertIn(f"Execution log:\n{run_log}", out)
+
+            res, out = _run_eval(stack_trace_file=str(tmp / "absent.pattern"))
+            self.assertEqual(res, crash_tester.EvidenceResult.MISMATCH)
+            self.assertIn("stored stack trace file is missing", out)
+            self.assertIn(f"Execution log:\n{run_log}", out)
+
+            trace_file.write_text("", encoding="utf-8")
+            res, out = _run_eval()
+            self.assertEqual(res, crash_tester.EvidenceResult.MISMATCH)
+            self.assertIn("stored stack trace file is empty", out)
+            self.assertIn(f"Execution log:\n{run_log}", out)
+
+            trace_file.write_text(r"unmatched_frame", encoding="utf-8")
+            res, out = _run_eval()
+            self.assertEqual(res, crash_tester.EvidenceResult.MISMATCH)
+            self.assertIn("symbolized stack trace did not match stored reference", out)
+            self.assertIn(f"Execution log:\n{run_log}", out)
+
+            res, out = _run_eval(
+                crash_pattern=r"runtime error: signed integer overflow",
+                crash_location_pattern=r"/src/other\.c:99:1",
+            )
+            self.assertEqual(res, crash_tester.EvidenceResult.MISMATCH)
+            self.assertIn("Symbolized crash location did not match", out)
+            self.assertIn(f"Execution log:\n{run_log}", out)
+
+            ref_traces = crash_tester.SymbolizedTraceReference((r"#0 .*other_fn.*",), 1)
+            res, out = _run_eval(
+                crash_pattern=r"runtime error: signed integer overflow",
+                _reference_traces=ref_traces,
+            )
+            self.assertEqual(res, crash_tester.EvidenceResult.MISMATCH)
+            self.assertIn("Unrecorded symbolized reference trace", out)
+            self.assertIn(f"Execution log:\n{run_log}", out)
+
+    @patch("harnessminimizer.reducer_runner.run_command")
+    def test_reference_and_fdp_dump_retry_without_rss_limit_on_libfuzzer_oom(self, mock_run_cmd):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reducer_runner.configure_work_dir(tmpdir)
+            oom_proc = _Proc(
+                returncode=71,
+                stdout="",
+                stderr="==1== ERROR: libFuzzer: out-of-memory (used: 2050Mb; limit: 2048Mb)\n",
+            )
+            crash_proc = _Proc(
+                returncode=77,
+                stdout="",
+                stderr="==2== ERROR: AddressSanitizer: heap-buffer-overflow on address 0x1\n",
+            )
+            mock_run_cmd.side_effect = [oom_proc, crash_proc]
+
+            got = reducer_runner._run_harness_for_crash_reference(
+                "/tmp/poc.out", "seed.bin", symbolize=False,
+            )
+            self.assertIs(got, crash_proc)
+            self.assertEqual(mock_run_cmd.call_count, 2)
+            self.assertEqual(mock_run_cmd.call_args_list[0].args[0], ["/tmp/poc.out", "seed.bin"])
+            self.assertEqual(
+                mock_run_cmd.call_args_list[1].args[0],
+                ["/tmp/poc.out", "-rss_limit_mb=0", "seed.bin"],
+            )
+            self.assertEqual(reducer_runner.get_poc_runtime_args(), ("-rss_limit_mb=0",))
+
+            reducer_runner.reset_poc_runtime_args()
+            mock_run_cmd.reset_mock()
+            trace_path = Path(tmpdir) / "fdp_trace.log"
+
+            def _dump_side_effect(cmd, *_args, **_kwargs):
+                if "-rss_limit_mb=0" not in cmd:
+                    trace_path.write_text("", encoding="utf-8")
+                    return oom_proc
+                self.assertFalse(trace_path.exists())
+                trace_path.write_text("S 100000 1\n", encoding="utf-8")
+                return crash_proc
+
+            mock_run_cmd.side_effect = _dump_side_effect
+            res_trace = reducer_runner.dump_fdp_trace("/tmp/tagged.out", "seed.bin")
+            self.assertEqual(res_trace, str(trace_path))
+            self.assertEqual(mock_run_cmd.call_count, 2)
+            self.assertEqual(reducer_runner.get_poc_runtime_args(), ("-rss_limit_mb=0",))
 
 
 if __name__ == "__main__":
