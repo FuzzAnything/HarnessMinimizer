@@ -12,7 +12,10 @@ from harnessminimizer.api import (
     process,
     reduce_with_config,
 )
-from harnessminimizer.reducer_runner import HarnessCrashDetected
+from harnessminimizer.reducer_runner import (
+    HarnessCrashDetected,
+    set_last_reference_exit_code,
+)
 
 
 class TestApiPipeline(unittest.TestCase):
@@ -54,6 +57,8 @@ class TestApiPipeline(unittest.TestCase):
             '// remove this comment-only line\n' + self.cleaned_source,
             encoding="utf-8",
         )
+        set_last_reference_exit_code(None)
+        self.addCleanup(set_last_reference_exit_code, None)
 
 
     def test_amortize_link_rejects_direct_mode(self):
@@ -821,6 +826,37 @@ class TestApiPipeline(unittest.TestCase):
         self.mock_get_symbolized_pattern.return_value = None
         with self.assertRaisesRegex(ValueError, "symbolize=1 crash pattern"):
             reduce_with_config(config)
+
+    @patch("harnessminimizer.api.get_last_reference_exit_code", return_value=0)
+    @patch("harnessminimizer.api.extract_crash_pattern_from_output", return_value=None)
+    @patch("harnessminimizer.api.check_harness_compilation")
+    @patch("harnessminimizer.api.check_tree_reducer")
+    def test_reduce_with_config_includes_exit_code_when_no_crash_pattern(
+        self,
+        _mock_check_tree,
+        _mock_check_compile,
+        _mock_extract,
+        _mock_exit_code,
+    ):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src = Path(tmpdir) / "h.cpp"
+            src.write_text(
+                'extern "C" int LLVMFuzzerTestOneInput(const unsigned char *, unsigned long) {\n'
+                '  return 0;\n}\n',
+                encoding="utf-8",
+            )
+            result = reduce_with_config(
+                ReductionConfig(
+                    harness_path=str(src),
+                    crash_input="seed.bin",
+                    work_dir=tmpdir,
+                )
+            )
+        self.assertFalse(result.success)
+        self.assertEqual(
+            result.failure_reason,
+            "Reference execution supplied no crash pattern (exit_code=0).",
+        )
 
 
 if __name__ == "__main__":

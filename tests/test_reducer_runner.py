@@ -42,6 +42,7 @@ class TestReducerRunner(unittest.TestCase):
         reducer_runner.set_dynamic_reference_crash_site(None)
         reducer_runner.set_symbolized_reference_crash_location_pattern(None)
         reducer_runner.set_reference_source_aliases(None)
+        reducer_runner.set_last_reference_exit_code(None)
         reducer_runner.configure_debug_logging(False)
 
     @patch("harnessminimizer.reducer_runner.run_supervised")
@@ -570,6 +571,64 @@ class TestReducerRunner(unittest.TestCase):
 
             self.assertEqual(out, str(source_path))
             mock_validate_trace.assert_called_once()
+
+    @patch("harnessminimizer.reducer_runner._capture_crash_reference_with_evidence")
+    def test_extract_crash_pattern_retains_failure_log_and_exit_code(self, mock_capture):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reducer_runner.configure_work_dir(tmpdir)
+            mock_capture.return_value = _Proc(returncode=0, stdout="normal out", stderr="normal err")
+            self.assertIsNone(
+                reducer_runner.extract_crash_pattern_from_output(
+                    "seed.bin",
+                    harness_path="/tmp/h.cpp",
+                )
+            )
+            self.assertEqual(reducer_runner.get_last_reference_exit_code(), 0)
+            log_path = Path(tmpdir) / "crash_reference.symbolize0.failure.log"
+            self.assertTrue(log_path.is_file())
+            text = log_path.read_text(encoding="utf-8")
+            self.assertIn("exit_code=0", text)
+            self.assertIn("normal out", text)
+            self.assertIn("normal err", text)
+
+            mock_capture.return_value = _Proc(returncode=77, stdout="unrecognized crash", stderr="tail")
+            with self.assertRaisesRegex(ValueError, "Raw sanitizer output:"):
+                reducer_runner.extract_crash_pattern_from_output(
+                    "seed.bin",
+                    harness_path="/tmp/h.cpp",
+                )
+            self.assertEqual(reducer_runner.get_last_reference_exit_code(), 77)
+            text = log_path.read_text(encoding="utf-8")
+            self.assertIn("exit_code=77", text)
+            self.assertIn("unrecognized crash", text)
+
+    @patch("harnessminimizer.reducer_runner.run_command")
+    def test_run_amortized_reference_candidate_raises_amortized_link_error_and_logs(self, mock_run_cmd):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reducer_runner.configure_work_dir(tmpdir)
+            mock_run_cmd.return_value = _Proc(
+                returncode=1, stdout="plugin stdout", stderr="plugin stderr"
+            )
+            with self.assertRaises(reducer_runner.AmortizedLinkError) as ctx:
+                reducer_runner.run_amortized_reference_candidate(
+                    "h.cpp",
+                    None,
+                    "AddressSanitizer",
+                    None,
+                    "-lfoo",
+                    "seed.bin",
+                    reducer_runner.PHASE3_SPLIT,
+                    "/tmp/runner.sock",
+                    None,
+                    symbolize=True,
+                )
+            self.assertIsInstance(ctx.exception, RuntimeError)
+            log_path = Path(tmpdir) / reducer_runner.AMORTIZED_REFERENCE_FAILURE_LOG_NAME
+            self.assertTrue(log_path.is_file())
+            text = log_path.read_text(encoding="utf-8")
+            self.assertIn("exit_code=1", text)
+            self.assertIn("plugin stdout", text)
+            self.assertIn("plugin stderr", text)
 
 
 if __name__ == "__main__":

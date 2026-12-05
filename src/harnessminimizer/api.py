@@ -43,6 +43,7 @@ from harnessminimizer.reducer_runner import (
     get_crash_tester_path,
     get_dynamic_reference_crash_site,
     get_last_interesting_file,
+    get_last_reference_exit_code,
     get_poc_runtime_args,
     get_reference_crash_pattern_symbolize_1,
     check_harness_compilation,
@@ -1790,12 +1791,18 @@ def _reduce_with_config(config: ReductionConfig) -> ReductionResult:
             failure_reason=f"Reference execution stopped inside the harness at {exc.location}.",
         )
     if not crash_pattern_symbolize_0:
+        ref_exit_code = get_last_reference_exit_code()
+        failure_reason = (
+            f"Reference execution supplied no crash pattern (exit_code={ref_exit_code})."
+            if ref_exit_code is not None
+            else "Reference execution supplied no crash pattern."
+        )
         return ReductionResult(
             reduced_harness="",
             tagged_harness="",
             fdp_trace="",
             success=False,
-            failure_reason="Reference execution supplied no crash pattern.",
+            failure_reason=failure_reason,
         )
     recorded_symbolized_pattern = get_reference_crash_pattern_symbolize_1()
     crash_pattern_symbolize_1 = recorded_symbolized_pattern

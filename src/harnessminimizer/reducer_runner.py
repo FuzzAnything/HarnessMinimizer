@@ -93,8 +93,14 @@ HARNESS_RUNNER_SOURCE_NAME = "harness_runner.cpp"
 FDP_REPLAY_RUNTIME_SOURCE_NAME = "fdp_replay_runtime.cpp"
 HARNESS_RUNNER_BINARY_NAME = "harness_runner"
 AMORTIZED_FALLBACK_STATE_SUFFIX = ".fallback-state"
+AMORTIZED_REFERENCE_FAILURE_LOG_NAME = "amortized_reference.failure.log"
 CRASH_PATTERN_SYMBOLIZE_0: str | None = None
 CRASH_PATTERN_SYMBOLIZE_1: str | None = None
+LAST_REFERENCE_EXIT_CODE: int | None = None
+
+
+class AmortizedLinkError(RuntimeError):
+    """Raised when amortized-link runner startup or baseline verification fails."""
 NORMAL_REFERENCE_STACK_DEPTH: int | None = None
 SYMBOLIZED_REFERENCE_STACK_DEPTH: int | None = None
 NORMAL_REFERENCE_STACK_DEPTH_STRICT = False
@@ -1787,14 +1793,14 @@ def start_amortized_runner(
             if return_code is not None:
                 terminate_process_group(process)
                 stdout, stderr = process.communicate(timeout=1)
-                raise RuntimeError(
+                raise AmortizedLinkError(
                     "Amortized-link runner failed during startup:\n"
                     f"{stdout}{stderr}\n"
                     "If the persistent runner cannot load this dependency set, "
                     "rerun without --amortize-link."
                 )
             if time.monotonic() >= deadline:
-                raise RuntimeError("Timed out waiting for amortized-link runner socket.")
+                raise AmortizedLinkError("Timed out waiting for amortized-link runner socket.")
             time.sleep(0.02)
         yield AmortizedRunner(
             socket_path=socket_path,
@@ -1868,12 +1874,25 @@ def run_amortized_reference_candidate(
     )
     output = proc.stdout + proc.stderr
     if proc.returncode != 77:
-        raise RuntimeError(
+        _save_amortized_reference_failure(f"exit_code={proc.returncode}\n{output}")
+        raise AmortizedLinkError(
             "The original harness did not preserve the crash in amortized-link mode.\n"
             f"{output}"
         )
     _record_reference_source_aliases(proc.stdout)
     return output
+
+
+def _save_amortized_reference_failure(content: str) -> None:
+    if TREEDUCER_DIR is None:
+        return
+    try:
+        (Path(get_work_dir()) / AMORTIZED_REFERENCE_FAILURE_LOG_NAME).write_text(
+            content,
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
 
 
 def _phase3_replay_flags(
@@ -2662,6 +2681,15 @@ def get_reference_crash_pattern_symbolize_1() -> str | None:
     return CRASH_PATTERN_SYMBOLIZE_1
 
 
+def set_last_reference_exit_code(exit_code: int | None) -> None:
+    global LAST_REFERENCE_EXIT_CODE
+    LAST_REFERENCE_EXIT_CODE = exit_code
+
+
+def get_last_reference_exit_code() -> int | None:
+    return LAST_REFERENCE_EXIT_CODE
+
+
 def set_normal_reference_stack_depth(depth: int | None) -> None:
     global NORMAL_REFERENCE_STACK_DEPTH
     NORMAL_REFERENCE_STACK_DEPTH = depth
@@ -2823,6 +2851,7 @@ def initialize_candidate_profile_events_file() -> str:
 def reset_stack_trace_state() -> None:
     """Remove persisted stack-trace validation artifacts from the work dir."""
     set_reference_crash_patterns()
+    set_last_reference_exit_code(None)
     set_normal_reference_stack_depth(None)
     set_symbolized_reference_stack_depth(None)
     set_normal_reference_stack_depth_strict(False)
@@ -2842,6 +2871,7 @@ def reset_stack_trace_state() -> None:
         str(Path(get_work_dir()) / "crash_reference.symbolize0.failure.log"),
         str(Path(get_work_dir()) / "crash_reference.symbolize1.failure.log"),
         str(Path(get_work_dir()) / "symbolized_trace_reference.failure.log"),
+        str(Path(get_work_dir()) / AMORTIZED_REFERENCE_FAILURE_LOG_NAME),
     ):
         try:
             os.remove(path)
@@ -3679,6 +3709,7 @@ def extract_crash_pattern_from_output(
     record_symbolized_crash_location: bool = False,
     record_symbolized_trace_set: bool = False,
 ) -> str | None:
+    set_last_reference_exit_code(None)
     set_symbolized_reference_traces(None, required=record_symbolized_trace_set)
     if record_symbolized_trace_set:
         set_symbolized_reference_stack_depth(None)
@@ -3697,8 +3728,13 @@ def extract_crash_pattern_from_output(
         harness_path=harness_path,
     )
     output = proc.stdout + "\n" + proc.stderr
+    set_last_reference_exit_code(proc.returncode)
     if not _is_reference_crash_exit(proc.returncode, output, harness_path):
         print("[!] Warning: No crash detected when running the harness. Output:\n" + output)
+        _save_reference_evidence_failure(
+            f"exit_code={proc.returncode}\n{output}",
+            symbolize=False,
+        )
         set_reference_crash_patterns()
         set_normal_reference_stack_depth(None)
         set_symbolized_reference_stack_depth(None)
@@ -3733,7 +3769,14 @@ def extract_crash_pattern_from_output(
 
     crash_pattern = _extract_crash_signature_from_output(output)
     if not crash_pattern:
-        raise ValueError("Failed to extract a valid crash pattern from the harness output. Output:\n" + output)
+        diagnostic = _save_reference_evidence_failure(
+            f"exit_code={proc.returncode}\n{output}",
+            symbolize=False,
+        )
+        raise ValueError(
+            "Failed to extract a valid crash pattern from the harness output. "
+            f"Raw sanitizer output: {diagnostic}\nOutput:\n" + output
+        )
     set_reference_crash_patterns(symbolize_0=crash_pattern)
     _persist_reference_crash_pattern(crash_pattern, symbolized=False)
 
