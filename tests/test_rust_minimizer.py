@@ -1732,6 +1732,103 @@ class TestRustApiPipelineMocked(unittest.TestCase):
         self.assertIn("Caused by:\n  no matching package named `serde` found", formatted)
         self.assertNotIn("Updating crates.io index", formatted)
 
+    def test_format_cargo_compile_failure_keeps_build_script_stderr_first(self) -> None:
+        noisy_stderr = "\n".join(
+            [f"   Compiling dep-{i} v0.1.{i}" for i in range(40)]
+            + [
+                "error: failed to run custom build command for `unused-sys v0.1.0 (/very/long/path)`",
+                "",
+                "Caused by:",
+                "  process didn't exit successfully: `/very/long/path/target/debug/build/unused-sys-123/build-script-build` (exit status: 101)",
+                "  --- stdout",
+                "  cargo:rerun-if-env-changed=UNRELATED_VAR",
+                "  cargo:rerun-if-changed=build.rs",
+                "",
+                "  --- stderr",
+                "  thread 'main' panicked at crates/unused-sys/build.rs:19:5:",
+                "  missing required native dependency libfoobar",
+                "",
+                "warning: build failed, waiting for other jobs to finish...",
+            ]
+        )
+        formatted = rust_support._format_cargo_compile_failure("", noisy_stderr)
+        head = formatted[:300]
+        self.assertIn("error: failed to run custom build command", head)
+        self.assertIn("build script stderr:", head)
+        self.assertIn("missing required native dependency libfoobar", head)
+        self.assertNotIn("cargo:rerun-if-changed=build.rs", head)
+
+    def test_compile_rust_reference_narrows_to_harness_referenced_crates_on_failure(self) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "ws"
+            root.mkdir()
+            (root / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["crates/used-lib", "crates/broken-unused"]\n',
+                encoding="utf-8",
+            )
+            for pkg, body in (
+                ("used-lib", "pub fn parse(_: &[u8]) {}\n"),
+                ("broken-unused", "pub fn broken() {}\n"),
+            ):
+                pdir = root / "crates" / pkg
+                (pdir / "src").mkdir(parents=True)
+                (pdir / "Cargo.toml").write_text(
+                    f'[package]\nname = "{pkg}"\nversion = "0.1.0"\nedition = "2021"\n',
+                    encoding="utf-8",
+                )
+                (pdir / "src" / "lib.rs").write_text(body, encoding="utf-8")
+
+            harness = Path(tmp) / "harness_001.rs"
+            harness.write_text("pub fn fuzz_target(data: &[u8]) { used_lib::parse(data); }\n", encoding="utf-8")
+            target_dir = Path(tmp) / "target"
+            target_triple = rust_support.get_rustc_host_triple()
+            bin_dir = target_dir / target_triple / "debug"
+            bin_dir.mkdir(parents=True)
+            built_bin = bin_dir / "poc_driver"
+            built_bin.write_bytes(b"\x7fELF-driver")
+            output_bin = Path(tmp) / "out" / "poc_driver"
+            work_dir = Path(tmp) / "work"
+
+            seen_manifests: list[str] = []
+
+            def fake_run(cmd, **_kwargs):
+                manifest_path = Path(cmd[cmd.index("--manifest-path") + 1])
+                manifest_text = manifest_path.read_text(encoding="utf-8")
+                seen_manifests.append(manifest_text)
+                if "broken-unused" in manifest_text:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        101,
+                        stdout="",
+                        stderr=(
+                            "error: failed to run custom build command for `broken-unused v0.1.0`\n\n"
+                            "Caused by:\n"
+                            "  process didn't exit successfully: `build-script-build` (exit status: 1)\n"
+                            "  --- stderr\n"
+                            "  boom\n"
+                        ),
+                    )
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch("harnessminimizer.rust_support.subprocess.run", side_effect=fake_run):
+                plan_path = rust_support.compile_rust_reference(
+                    str(harness),
+                    f"--rust-project-dir={root} --rust-target-dir={target_dir} --rust-target={target_triple} --rust-no-asan",
+                    "",
+                    str(output_bin),
+                    work_dir,
+                )
+
+            self.assertEqual(len(seen_manifests), 2)
+            self.assertIn("broken-unused", seen_manifests[0])
+            self.assertNotIn("broken-unused", seen_manifests[1])
+            self.assertIn("used-lib", seen_manifests[1])
+            saved_plan = json.loads(plan_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved_plan["narrowed_crates"], ["used-lib"])
+            self.assertTrue(output_bin.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1469,6 +1469,52 @@ _CARGO_NON_ERROR_HEADER_RE = re.compile(r"^\s*(?:warning(?:\[[^\]]+\])?:|note:)"
 _CARGO_CAUSED_BY_RE = re.compile(r"^\s*Caused by:")
 
 
+def _extract_build_script_stderr(block: str) -> str | None:
+    """Extract dedented non-empty lines under Cargo's ``--- stderr`` section."""
+    lines = block.splitlines()
+    stderr_lines: list[str] = []
+    in_stderr = False
+    for line in lines:
+        stripped = line.strip()
+        if not in_stderr:
+            if stripped == "--- stderr":
+                in_stderr = True
+            continue
+        if stripped.startswith("--- ") and stripped != "--- stderr":
+            break
+        stderr_lines.append(line)
+    while stderr_lines and not stderr_lines[0].strip():
+        stderr_lines.pop(0)
+    while stderr_lines and not stderr_lines[-1].strip():
+        stderr_lines.pop()
+    non_empty = [line for line in stderr_lines if line.strip()]
+    if not non_empty:
+        return None
+    common_indent = min(len(line) - len(line.lstrip()) for line in non_empty)
+    dedented = "\n".join(line[common_indent:] if line.strip() else "" for line in stderr_lines)
+    if len(dedented) > 2048:
+        dedented = dedented[:2016].rstrip() + "\n... [truncated] ..."
+    return dedented
+
+
+def _format_caused_by_block(block: str) -> str:
+    """Put Cargo custom build script ``--- stderr`` lines ahead of noisy path/stdout details."""
+    build_stderr = _extract_build_script_stderr(block)
+    if build_stderr is None:
+        return block
+    summary_lines: list[str] = []
+    for line in block.splitlines():
+        if line.strip() in {"--- stdout", "--- stderr"}:
+            break
+        if line.strip():
+            summary_lines.append(line)
+    indented_stderr = "\n".join(f"  {line}" if line else "" for line in build_stderr.splitlines())
+    parts = [f"build script stderr:\n{indented_stderr}"]
+    if summary_lines:
+        parts.append("\n".join(summary_lines))
+    return "\n\n".join(parts)
+
+
 def _format_cargo_compile_failure(stdout: str, stderr: str) -> str:
     """Place concrete Cargo/rustc error diagnostics before verbose build progress."""
     json_errors: list[str] = []
@@ -1495,30 +1541,53 @@ def _format_cargo_compile_failure(stdout: str, stderr: str) -> str:
     stderr_clean = re.sub(r"\x1b\[[0-9;]*m", "", raw_stderr)
     stderr_blocks: list[str] = []
     current_block: list[str] = []
+    current_is_caused_by = False
+
+    def _flush_block() -> None:
+        nonlocal current_block, current_is_caused_by
+        if not current_block:
+            return
+        block_text = "\n".join(current_block).strip()
+        if block_text:
+            stderr_blocks.append(
+                _format_caused_by_block(block_text) if current_is_caused_by else block_text
+            )
+        current_block = []
+        current_is_caused_by = False
+
     for line in stderr_clean.splitlines():
-        if _CARGO_ERROR_START_RE.match(line):
-            if current_block:
-                stderr_blocks.append("\n".join(current_block).strip())
-                current_block = []
+        if not (current_is_caused_by and line[:1].isspace()) and _CARGO_ERROR_START_RE.match(line):
+            _flush_block()
             if json_errors and re.match(r"^\s*error: could not compile\b", line):
                 continue
             current_block.append(line)
             continue
         if not current_block and stderr_blocks and _CARGO_CAUSED_BY_RE.match(line):
             current_block.append(line)
+            current_is_caused_by = True
             continue
         if current_block:
-            if (
+            if current_is_caused_by:
+                if (
+                    _CARGO_PROGRESS_LINE_RE.match(line)
+                    or (
+                        line.strip()
+                        and not line[:1].isspace()
+                        and not _CARGO_CAUSED_BY_RE.match(line)
+                    )
+                ):
+                    _flush_block()
+                else:
+                    current_block.append(line)
+            elif (
                 _CARGO_PROGRESS_LINE_RE.match(line)
                 or _CARGO_NON_ERROR_HEADER_RE.match(line)
                 or not line.strip()
             ):
-                stderr_blocks.append("\n".join(current_block).strip())
-                current_block = []
+                _flush_block()
             else:
                 current_block.append(line)
-    if current_block:
-        stderr_blocks.append("\n".join(current_block).strip())
+    _flush_block()
 
     diagnostics = list(json_errors)
     for block in stderr_blocks:
@@ -1542,6 +1611,20 @@ def _format_cargo_compile_failure(stdout: str, stderr: str) -> str:
         if tail_budget > 128:
             return f"{joined}\n\n[cargo stderr]\n{non_progress[-tail_budget:]}"
     return joined
+
+
+def _filter_crates_referenced_by_harness(
+    crates: list[RustCrateInfo],
+    harness_source: str,
+) -> list[RustCrateInfo]:
+    """Return workspace crates whose Rust library identifier appears in *harness_source*."""
+    cleaned = _strip_rust_comments_and_strings(harness_source)
+    matched: list[RustCrateInfo] = []
+    for crate in crates:
+        idents = {crate.lib_name, crate.name.replace("-", "_")}
+        if any(re.search(rf"\b{re.escape(ident)}\b", cleaned) for ident in idents if ident):
+            matched.append(crate)
+    return matched
 
 
 def compile_rust_reference(
@@ -1577,34 +1660,60 @@ def compile_rust_reference(
     if config.use_asan and shutil.which("rustup"):
         base_cmd.append("+nightly")
     base_cmd.append("build")
-    tail_args = [
-        "--manifest-path", str(ws / "Cargo.toml"),
-        "--target", config.target_triple,
-        "--bin", bin_name,
-        "--message-format=json-render-diagnostics",
-    ]
-    offline_cmd = [*base_cmd, "--offline", *tail_args]
-    proc = subprocess.run(
-        offline_cmd, env=env, cwd=str(ws), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False
-    )
-    if proc.returncode != 0 and env.get("CARGO_NET_OFFLINE", "").lower() not in {"1", "true", "yes"}:
-        combined = f"{proc.stderr}\n{proc.stdout}".lower()
-        if any(
-            hint in combined
-            for hint in (
-                "offline",
-                "no matching package",
-                "not cached",
-                "failed to select a version",
-                "attempting to make an http request",
-                "lock file needs to be updated",
-                "source replacement",
+
+    def _run_cargo_build(ws_dir: Path) -> subprocess.CompletedProcess[str]:
+        tail_args = [
+            "--manifest-path", str(ws_dir / "Cargo.toml"),
+            "--target", config.target_triple,
+            "--bin", bin_name,
+            "--message-format=json-render-diagnostics",
+        ]
+        offline_cmd = [*base_cmd, "--offline", *tail_args]
+        result = subprocess.run(
+            offline_cmd, env=env, cwd=str(ws_dir), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False
+        )
+        if result.returncode != 0 and env.get("CARGO_NET_OFFLINE", "").lower() not in {"1", "true", "yes"}:
+            combined = f"{result.stderr}\n{result.stdout}".lower()
+            if any(
+                hint in combined
+                for hint in (
+                    "offline",
+                    "no matching package",
+                    "not cached",
+                    "failed to select a version",
+                    "attempting to make an http request",
+                    "lock file needs to be updated",
+                    "source replacement",
+                )
+            ):
+                online_cmd = [*base_cmd, *tail_args]
+                result = subprocess.run(
+                    online_cmd, env=env, cwd=str(ws_dir), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False
+                )
+        return result
+
+    effective_crates = crates
+    narrowed_crate_names: list[str] = []
+    proc = _run_cargo_build(ws)
+    if proc.returncode != 0:
+        referenced = _filter_crates_referenced_by_harness(crates, harness_text)
+        if 0 < len(referenced) < len(crates):
+            ws_narrowed = scaffold_rust_candidate_crate(
+                harness_path,
+                work / "rust_ref_crate_narrowed",
+                config,
+                crates=referenced,
+                panic_exit_code=panic_exit_code,
+                bin_name=bin_name,
             )
-        ):
-            online_cmd = [*base_cmd, *tail_args]
-            proc = subprocess.run(
-                online_cmd, env=env, cwd=str(ws), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False
-            )
+            narrowed_proc = _run_cargo_build(ws_narrowed)
+            if narrowed_proc.returncode == 0:
+                proc = narrowed_proc
+                effective_crates = referenced
+                narrowed_crate_names = [crate.name for crate in referenced]
+            else:
+                err = _format_cargo_compile_failure(narrowed_proc.stdout, narrowed_proc.stderr)
+                raise RuntimeError(f"Failed to compile Rust harness via cargo: {err}")
     if proc.returncode != 0:
         err = _format_cargo_compile_failure(proc.stdout, proc.stderr)
         raise RuntimeError(f"Failed to compile Rust harness via cargo: {err}")
@@ -1618,11 +1727,13 @@ def compile_rust_reference(
 
     plan = _extract_direct_plan_from_cargo_json(
         proc.stdout,
-        crates,
+        effective_crates,
         config,
         harness_uses_arbitrary=harness_uses_arbitrary,
         harness_source=harness_text,
     )
+    if narrowed_crate_names:
+        plan["narrowed_crates"] = narrowed_crate_names
     plan_path = Path(config.plan_file) if config.plan_file else (work / RUST_DIRECT_PLAN_FILE)
     replace_regular_file(plan_path, (json.dumps(plan, indent=2, sort_keys=True) + "\n").encode("utf-8"))
     return plan_path
@@ -1802,10 +1913,17 @@ def compile_rust_candidate(
     with tempfile.TemporaryDirectory(
         prefix="hm_cargo_", dir=os.environ.get("HARNESSMINIMIZER_TMPDIR", "/tmp")
     ) as tmp_dir:
+        fallback_crates = None
+        if isinstance(plan, dict) and isinstance(plan.get("narrowed_crates"), list) and plan["narrowed_crates"]:
+            allowed = set(plan["narrowed_crates"])
+            filtered = [c for c in discover_rust_crates(config.project_dir) if c.name in allowed]
+            if filtered:
+                fallback_crates = filtered
         ws = scaffold_rust_candidate_crate(
             str(candidate_path),
             Path(tmp_dir) / "crate",
             config,
+            crates=fallback_crates,
             package_name=fallback_pkg,
             bin_name=fallback_bin,
         )
