@@ -1689,6 +1689,49 @@ class TestRustApiPipelineMocked(unittest.TestCase):
             cyc_crates = rust_support.discover_rust_crates(str(cyc))
             self.assertEqual({c.name for c in cyc_crates}, {"a", "b"})
 
+    def test_format_cargo_compile_failure_leads_with_concrete_errors(self) -> None:
+        noisy_stderr = "\n".join(
+            [f"   Compiling dep-{i} v0.1.{i}" for i in range(80)]
+            + ["error: could not compile `hm_rust_harness` (lib) due to 1 previous error"]
+        )
+        json_stdout = "\n".join([
+            json.dumps({
+                "reason": "compiler-message",
+                "message": {
+                    "level": "warning",
+                    "rendered": "warning: unused import",
+                },
+            }),
+            json.dumps({
+                "reason": "compiler-message",
+                "message": {
+                    "level": "error",
+                    "rendered": "error[E0433]: failed to resolve: use of undeclared crate `missing_crate`\n --> src/lib.rs:3:5",
+                },
+            }),
+        ])
+        formatted = rust_support._format_cargo_compile_failure(json_stdout, noisy_stderr)
+        self.assertTrue(formatted.startswith("error[E0433]: failed to resolve"))
+        self.assertNotIn("Compiling dep-0", formatted)
+        self.assertNotIn("warning: unused import", formatted)
+
+    def test_format_cargo_compile_failure_extracts_stderr_only_cargo_errors(self) -> None:
+        noisy_stderr = "\n".join(
+            ["    Updating crates.io index", " Downloading crates ..."]
+            + [f"   Compiling crate-{i} v1.0.0" for i in range(60)]
+            + [
+                "error: failed to select a version for `serde`.",
+                "    ... required by package `demo v0.1.0`",
+                "",
+                "Caused by:",
+                "  no matching package named `serde` found",
+            ]
+        )
+        formatted = rust_support._format_cargo_compile_failure("", noisy_stderr)
+        self.assertTrue(formatted.startswith("error: failed to select a version for `serde`."))
+        self.assertIn("Caused by:\n  no matching package named `serde` found", formatted)
+        self.assertNotIn("Updating crates.io index", formatted)
+
 
 if __name__ == "__main__":
     unittest.main()

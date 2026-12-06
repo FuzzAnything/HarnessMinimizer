@@ -1460,6 +1460,90 @@ def _extract_direct_plan_from_cargo_json(
     }
 
 
+_CARGO_PROGRESS_LINE_RE = re.compile(
+    r"^\s*(?:Compiling|Checking|Downloading|Downloaded|Updating|Locking|Fresh|Finished|"
+    r"Packaging|Archiving|Scraping|Documenting|Blocking waiting for file lock)\b"
+)
+_CARGO_ERROR_START_RE = re.compile(r"^\s*(?:error(?:\[E\d+\])?:|fatal error:)")
+_CARGO_NON_ERROR_HEADER_RE = re.compile(r"^\s*(?:warning(?:\[[^\]]+\])?:|note:)")
+_CARGO_CAUSED_BY_RE = re.compile(r"^\s*Caused by:")
+
+
+def _format_cargo_compile_failure(stdout: str, stderr: str) -> str:
+    """Place concrete Cargo/rustc error diagnostics before verbose build progress."""
+    json_errors: list[str] = []
+    seen: set[str] = set()
+    for line in (stdout or "").splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            record = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(record, dict) or record.get("reason") != "compiler-message":
+            continue
+        message = record.get("message")
+        if not isinstance(message, dict) or message.get("level") != "error":
+            continue
+        rendered = (message.get("rendered") or message.get("message") or "").strip()
+        if rendered and rendered not in seen:
+            seen.add(rendered)
+            json_errors.append(rendered)
+
+    raw_stderr = (stderr or "").strip()
+    stderr_clean = re.sub(r"\x1b\[[0-9;]*m", "", raw_stderr)
+    stderr_blocks: list[str] = []
+    current_block: list[str] = []
+    for line in stderr_clean.splitlines():
+        if _CARGO_ERROR_START_RE.match(line):
+            if current_block:
+                stderr_blocks.append("\n".join(current_block).strip())
+                current_block = []
+            if json_errors and re.match(r"^\s*error: could not compile\b", line):
+                continue
+            current_block.append(line)
+            continue
+        if not current_block and stderr_blocks and _CARGO_CAUSED_BY_RE.match(line):
+            current_block.append(line)
+            continue
+        if current_block:
+            if (
+                _CARGO_PROGRESS_LINE_RE.match(line)
+                or _CARGO_NON_ERROR_HEADER_RE.match(line)
+                or not line.strip()
+            ):
+                stderr_blocks.append("\n".join(current_block).strip())
+                current_block = []
+            else:
+                current_block.append(line)
+    if current_block:
+        stderr_blocks.append("\n".join(current_block).strip())
+
+    diagnostics = list(json_errors)
+    for block in stderr_blocks:
+        if block and block not in seen:
+            seen.add(block)
+            diagnostics.append(block)
+
+    if not diagnostics:
+        return raw_stderr or (stdout or "").strip() or "cargo build failed"
+
+    joined = "\n\n".join(diagnostics)
+    max_diag = 12288
+    if len(joined) > max_diag:
+        joined = joined[: max_diag - 32].rstrip() + "\n... [truncated] ..."
+    non_progress = "\n".join(
+        line for line in stderr_clean.splitlines()
+        if line.strip() and not _CARGO_PROGRESS_LINE_RE.match(line)
+    ).strip()
+    if non_progress and non_progress not in joined:
+        tail_budget = min(4096, 16384 - len(joined) - 24)
+        if tail_budget > 128:
+            return f"{joined}\n\n[cargo stderr]\n{non_progress[-tail_budget:]}"
+    return joined
+
+
 def compile_rust_reference(
     harness_path: str,
     compile_flags: str | None,
@@ -1522,7 +1606,7 @@ def compile_rust_reference(
                 online_cmd, env=env, cwd=str(ws), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False
             )
     if proc.returncode != 0:
-        err = proc.stderr.strip() or proc.stdout.strip() or "cargo build failed"
+        err = _format_cargo_compile_failure(proc.stdout, proc.stderr)
         raise RuntimeError(f"Failed to compile Rust harness via cargo: {err}")
 
     built_bin = Path(config.target_dir) / config.target_triple / "debug" / bin_name
@@ -1740,7 +1824,7 @@ def compile_rust_candidate(
             cmd, env=env, cwd=str(ws), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False
         )
         if proc.returncode != 0:
-            return proc.returncode or -1, cmd, proc.stderr.strip() or proc.stdout.strip()
+            return proc.returncode or -1, cmd, _format_cargo_compile_failure(proc.stdout, proc.stderr)
         built = Path(config.target_dir) / config.target_triple / "debug" / fallback_bin
         if not built.is_file():
             return -1, cmd, f"Missing compiled Rust binary at {built}"
