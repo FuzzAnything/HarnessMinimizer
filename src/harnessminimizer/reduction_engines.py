@@ -6,6 +6,7 @@ Perses script translates the result to the zero/nonzero contract of Perses.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import lru_cache
 import hashlib
 import json
@@ -18,6 +19,11 @@ import subprocess
 import sys
 import tempfile
 
+from harnessminimizer.oom_forensics import (
+    build_signal_forensics,
+    is_signal_kill_exit,
+    snapshot_cgroup_memory,
+)
 from harnessminimizer.process_supervisor import run_supervised, treereduce_binary
 from harnessminimizer.safe_files import replace_regular_file
 from harnessminimizer.macro_headers import MacroPreparation, prepare_macro_headers
@@ -281,12 +287,55 @@ class ReducerInvocation:
         except OSError as error:
             print(f"Could not save reducer exit status: {error}", file=sys.stderr)
 
+    def _capture_signal_forensics(
+        self,
+        returncode: int,
+        before_memory: dict,
+        started_at: str,
+        *,
+        persist: bool,
+    ) -> str | None:
+        if not is_signal_kill_exit(returncode):
+            return None
+        exited_at = datetime.now(timezone.utc).isoformat()
+        after_memory = snapshot_cgroup_memory()
+        forensics = build_signal_forensics(
+            before_memory,
+            after_memory,
+            returncode=returncode,
+            started_at=started_at,
+            exited_at=exited_at,
+        )
+        self.metadata["oom_forensics"] = forensics
+        summary = str(forensics["summary"])
+        print(f"[!] {summary}", file=sys.stderr, flush=True)
+        if persist:
+            self._record_exit("exited", returncode)
+        return summary
+
     def run(self, supervisor=run_supervised) -> subprocess.CompletedProcess:
         kwargs = dict(stderr=subprocess.STDOUT, text=True, check=False, timeout=None, private_tmpdir=True)
         if self.env is not None:
             kwargs["env"] = self.env
+        before_memory = snapshot_cgroup_memory()
+        started_at = datetime.now(timezone.utc).isoformat()
         if self.log_path is None:
-            return supervisor(self.command, **kwargs)
+            result = supervisor(self.command, **kwargs)
+            summary = self._capture_signal_forensics(
+                result.returncode,
+                before_memory,
+                started_at,
+                persist=self.destination.parent.is_dir(),
+            )
+            if summary is not None:
+                stdout = result.stdout or ""
+                if isinstance(stdout, bytes):
+                    stdout = stdout.decode("utf-8", errors="replace")
+                combined = f"{stdout}\n{summary}" if stdout else summary
+                return subprocess.CompletedProcess(
+                    result.args, result.returncode, combined, result.stderr or ""
+                )
+            return result
         try:
             with self.log_path.open("w", encoding="utf-8") as log:
                 result = supervisor(self.command, stdout=log, cwd=self.cwd, **kwargs)
@@ -296,14 +345,23 @@ class ReducerInvocation:
         except (OSError, subprocess.SubprocessError):
             self._record_exit("execution_error")
             raise
+        summary = self._capture_signal_forensics(
+            result.returncode,
+            before_memory,
+            started_at,
+            persist=False,
+        )
         self._record_exit("exited", result.returncode)
         if result.returncode:
             # Preserve useful failure evidence without loading a potentially large log.
             with self.log_path.open("rb") as log:
                 log.seek(max(0, self.log_path.stat().st_size - 16384))
                 tail = log.read().decode("utf-8", errors="replace")
+            output = f"Perses log: {self.log_path}\n{tail}"
+            if summary is not None:
+                output = f"{output}\n{summary}"
             result = subprocess.CompletedProcess(
-                result.args, result.returncode, f"Perses log: {self.log_path}\n{tail}", "",
+                result.args, result.returncode, output, "",
             )
         return result
 
